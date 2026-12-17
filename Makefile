@@ -7,7 +7,7 @@ PKG_CONFIG ?= pkg-config
 WAYLAND_SCANNER ?= wayland-scanner
 CC ?= cc
 
-PKGS = wayland-client xcb xcb-shape xcb-randr xcb-keysyms xkbcommon pixman-1 fcft libpng
+PKGS = wayland-client xcb xcb-shape xcb-randr xcb-render xcb-keysyms xkbcommon pixman-1 fcft libpng
 LAYER_SHELL_XML = protocols/wlr-layer-shell-unstable-v1.xml
 
 CFLAGS ?= -O2

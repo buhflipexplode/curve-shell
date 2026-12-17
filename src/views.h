@@ -106,11 +106,18 @@ uint64_t shell_now_ms(void);
 /* Lifecycle & state refresh */
 shell_view_t shell_parse_view_name(const char *name);
 const char *shell_view_to_name(shell_view_t v);
+bool view_needs_text_input(shell_view_t v);
 void shell_state_init(shell_state_t *st);
 void shell_state_fini(shell_state_t *st);
 void shell_state_open_view(shell_state_t *st, shell_view_t view);
 void shell_state_refresh(shell_state_t *st);
 bool shell_notify_outside_dismiss(shell_state_t *st);
+void shell_on_wm_ws_update(shell_state_t *st, int new_ws,
+                           bool has_theme, bool theme_light);
+bool shell_handle_global_shortcut(shell_state_t *st, uint32_t keysym,
+                                  uint8_t keycode, bool mod_alt,
+                                  bool mod_ctrl, bool mod_shift,
+                                  bool is_x11, bool dry_run);
 const curve_theme_t *shell_state_theme(const shell_state_t *st);
 
 /* Card geometry for active popover within an output of (out_w, out_h) */

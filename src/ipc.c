@@ -306,6 +306,74 @@ bool ipc_wm_send_cmd(const char *cmd, char *reply, size_t reply_cap)
 	return strncmp(rb, "OK", 2) == 0;
 }
 
+int ipc_wm_subscribe(void)
+{
+	char sock[256];
+	if (!ipc_find_wm_socket(sock, sizeof(sock)))
+		return -1;
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+
+	struct sockaddr_un sun;
+	memset(&sun, 0, sizeof(sun));
+	sun.sun_family = AF_UNIX;
+	if (strlen(sock) >= sizeof(sun.sun_path)) {
+		close(fd);
+		return -1;
+	}
+	safe_copy(sun.sun_path, sizeof(sun.sun_path), sock);
+
+	int fl = fcntl(fd, F_GETFL, 0);
+	if (fl >= 0)
+		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
+		close(fd);
+		return -1;
+	}
+	ssize_t wr = send(fd, "subscribe\n", 10, MSG_NOSIGNAL);
+	if (wr != 10) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+bool ipc_wm_parse_json_push(const char *json, int *out_ws,
+                            bool *has_theme, bool *out_theme_light)
+{
+	if (!json || !out_ws)
+		return false;
+	*out_ws = 0;
+	if (has_theme) *has_theme = false;
+	if (out_theme_light) *out_theme_light = false;
+
+	const char *p_ws = strstr(json, "\"ws\":");
+	if (!p_ws)
+		return false;
+	p_ws += 5;
+	while (*p_ws == ' ' || *p_ws == '\t')
+		p_ws++;
+	int ws = atoi(p_ws);
+	if (ws < 1 || ws > 10)
+		return false;
+	*out_ws = ws;
+
+	const char *p_th = strstr(json, "\"theme\":\"");
+	if (p_th) {
+		p_th += 9;
+		if (strncmp(p_th, "light\"", 6) == 0) {
+			if (has_theme) *has_theme = true;
+			if (out_theme_light) *out_theme_light = true;
+		} else if (strncmp(p_th, "dark\"", 5) == 0) {
+			if (has_theme) *has_theme = true;
+			if (out_theme_light) *out_theme_light = false;
+		}
+	}
+	return true;
+}
+
 bool ipc_wm_app_is_running(const wm_status_t *st, const char *app_id)
 {
 	if (!st || !app_id || !*app_id || !st->apps_running[0])

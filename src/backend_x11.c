@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: 0BSD */
 #include "backend.h"
+#include "x11_cursor.h"
 
 #include <errno.h>
 #include <math.h>
@@ -32,6 +33,7 @@ typedef struct x11_ctx {
 	xcb_screen_t *screen;
 	xcb_key_symbols_t *keysyms;
 	xcb_gcontext_t gc;
+	xcb_cursor_t cursor;
 
 	int scr_w;
 	int scr_h;
@@ -51,6 +53,7 @@ typedef struct x11_ctx {
 	/* Popover override-redirect window */
 	xcb_window_t pop_win;
 	bool pop_mapped;
+	bool pop_kb_grabbed;
 	int card_x, card_y, card_w, card_h;
 	int prev_pop_x, prev_pop_y, prev_pop_w, prev_pop_h;
 	uint32_t *pop_pixels;
@@ -71,6 +74,9 @@ typedef struct x11_ctx {
 
 	uint64_t last_bg_poll_ms;
 	time_t last_theme_mtime;
+	int wm_sub_fd;
+	char wm_sub_buf[8192];
+	size_t wm_sub_len;
 
 	shell_state_t *st;
 	const ui_fonts_t *fonts;
@@ -400,10 +406,17 @@ static void x11_pop_hide(x11_ctx_t *ctx)
 {
 	if (ctx->pop_mapped) {
 		xcb_ungrab_pointer(ctx->conn, XCB_CURRENT_TIME);
-		xcb_ungrab_keyboard(ctx->conn, XCB_CURRENT_TIME);
+		if (ctx->pop_kb_grabbed) {
+			xcb_ungrab_keyboard(ctx->conn, XCB_CURRENT_TIME);
+			ctx->pop_kb_grabbed = false;
+		}
 		xcb_unmap_window(ctx->conn, ctx->pop_win);
 		xcb_flush(ctx->conn);
 		ctx->pop_mapped = false;
+	} else if (ctx->pop_kb_grabbed) {
+		xcb_ungrab_keyboard(ctx->conn, XCB_CURRENT_TIME);
+		xcb_flush(ctx->conn);
+		ctx->pop_kb_grabbed = false;
 	}
 	ctx->st->active_view = VIEW_NONE;
 }
@@ -483,16 +496,27 @@ static void x11_pop_render(x11_ctx_t *ctx)
 			                       ctx->card_w, ctx->card_h, false);
 		}
 
+		bool need_kb = view_needs_text_input(ctx->st->active_view);
 		if (!ctx->pop_mapped) {
 			xcb_map_window(ctx->conn, ctx->pop_win);
 			xcb_grab_pointer(ctx->conn, 1, ctx->pop_win,
 			                 XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE |
 			                 XCB_EVENT_MASK_POINTER_MOTION,
 			                 XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
-			                 XCB_NONE, XCB_NONE, XCB_CURRENT_TIME);
+			                 XCB_NONE, ctx->cursor, XCB_CURRENT_TIME);
+			if (need_kb) {
+				xcb_grab_keyboard(ctx->conn, 1, ctx->pop_win, XCB_CURRENT_TIME,
+				                  XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+				ctx->pop_kb_grabbed = true;
+			}
+			ctx->pop_mapped = true;
+		} else if (need_kb && !ctx->pop_kb_grabbed) {
 			xcb_grab_keyboard(ctx->conn, 1, ctx->pop_win, XCB_CURRENT_TIME,
 			                  XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-			ctx->pop_mapped = true;
+			ctx->pop_kb_grabbed = true;
+		} else if (!need_kb && ctx->pop_kb_grabbed) {
+			xcb_ungrab_keyboard(ctx->conn, XCB_CURRENT_TIME);
+			ctx->pop_kb_grabbed = false;
 		}
 
 		blit_composited_to_window(ctx, ctx->pop_win, ctx->pop_pixels,
@@ -694,10 +718,42 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 	case XCB_KEY_PRESS: {
 		xcb_key_press_event_t *e = (xcb_key_press_event_t *)ev;
 		if (!ctx->pop_mapped || !ctx->keysyms) break;
-		int col = (e->state & XCB_MOD_MASK_SHIFT) ? 1 : 0;
+		uint16_t clean_mods = (e->state & 0x00FFu) &
+			~(XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2 | XCB_MOD_MASK_3 | XCB_MOD_MASK_5);
+		bool mod_alt   = (clean_mods & XCB_MOD_MASK_1) != 0;
+		bool mod_ctrl  = (clean_mods & XCB_MOD_MASK_CONTROL) != 0;
+		bool mod_shift = (clean_mods & XCB_MOD_MASK_SHIFT) != 0;
+
+		xcb_keysym_t base_sym = xcb_key_symbols_get_keysym(ctx->keysyms, e->detail, 0);
+		int col = mod_shift ? 1 : 0;
 		xcb_keysym_t sym = xcb_key_symbols_get_keysym(ctx->keysyms, e->detail, col);
+		uint32_t probe_sym = (uint32_t)(base_sym != XCB_NO_SYMBOL ? base_sym : sym);
+
+		/* Forward global WM shortcuts (Alt+1..0, Alt+Shift+1..0, Alt+Enter/Space/D/M/S/T/Q/F,
+		 * Ctrl+K, media keys) immediately so an open search menu never traps keyboard navigation! */
+		shell_view_t saved_view = ctx->st->active_view;
+		if (shell_handle_global_shortcut(ctx->st, probe_sym, e->detail,
+		                                 mod_alt, mod_ctrl, mod_shift, true, true)) {
+			if (ctx->st->want_dismiss) {
+				ctx->st->want_dismiss = false;
+				x11_pop_hide(ctx);
+				ctx->st->active_view = saved_view;
+				shell_handle_global_shortcut(ctx->st, probe_sym, e->detail,
+				                             mod_alt, mod_ctrl, mod_shift, true, false);
+				ctx->st->active_view = VIEW_NONE;
+				if (!ctx->opts->daemon_mode && !ctx->opts->dock_only)
+					ctx->quit = true;
+				else
+					ctx->st->want_dismiss = false;
+			} else {
+				shell_handle_global_shortcut(ctx->st, probe_sym, e->detail,
+				                             mod_alt, mod_ctrl, mod_shift, true, false);
+			}
+			break;
+		}
+
 		char utf8[4] = "";
-		if (sym >= 0x20 && sym <= 0x7E) {
+		if (!mod_alt && !mod_ctrl && sym >= 0x20 && sym <= 0x7E) {
 			utf8[0] = (char)sym;
 			utf8[1] = '\0';
 		}
@@ -774,12 +830,60 @@ static void x11_poll_expanded_dock(x11_ctx_t *ctx)
 	free(rep);
 }
 
+static void drain_wm_sub_x11(x11_ctx_t *ctx)
+{
+	if (ctx->wm_sub_fd < 0) return;
+	for (;;) {
+		if (ctx->wm_sub_len + 1 >= sizeof(ctx->wm_sub_buf))
+			ctx->wm_sub_len = 0;
+		ssize_t n = read(ctx->wm_sub_fd, ctx->wm_sub_buf + ctx->wm_sub_len,
+		                 sizeof(ctx->wm_sub_buf) - 1 - ctx->wm_sub_len);
+		if (n > 0) {
+			ctx->wm_sub_len += (size_t)n;
+			ctx->wm_sub_buf[ctx->wm_sub_len] = '\0';
+			char *start = ctx->wm_sub_buf;
+			char *nl;
+			while ((nl = strchr(start, '\n')) != NULL) {
+				*nl = '\0';
+				int new_ws = 0;
+				bool has_th = false, th_light = false;
+				if (ipc_wm_parse_json_push(start, &new_ws, &has_th, &th_light)) {
+					shell_on_wm_ws_update(ctx->st, new_ws, has_th, th_light);
+				}
+				start = nl + 1;
+			}
+			size_t rem = strlen(start);
+			if (rem > 0 && start != ctx->wm_sub_buf)
+				memmove(ctx->wm_sub_buf, start, rem);
+			ctx->wm_sub_len = rem;
+			ctx->wm_sub_buf[rem] = '\0';
+		} else if (n == 0) {
+			close(ctx->wm_sub_fd);
+			ctx->wm_sub_fd = -1;
+			ctx->wm_sub_len = 0;
+			break;
+		} else {
+			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+				close(ctx->wm_sub_fd);
+				ctx->wm_sub_fd = -1;
+				ctx->wm_sub_len = 0;
+			}
+			break;
+		}
+	}
+}
+
 static void check_bg_updates_x11(x11_ctx_t *ctx)
 {
 	uint64_t now = shell_now_ms();
 	if (now - ctx->last_bg_poll_ms < 1000ULL)
 		return;
 	ctx->last_bg_poll_ms = now;
+
+	if (ctx->wm_sub_fd < 0) {
+		ctx->wm_sub_fd = ipc_wm_subscribe();
+		ctx->wm_sub_len = 0;
+	}
 
 	bool need_wm = (ctx->st->wm.output_count > 1);
 	const char *home = getenv("HOME");
@@ -839,6 +943,10 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 	ctx.st = st;
 	ctx.fonts = fonts;
 	ctx.opts = opts;
+	ctx.wm_sub_fd = -1;
+
+	setenv("XCURSOR_THEME", "Adwaita", 0);
+	setenv("XCURSOR_SIZE", "24", 0);
 
 	signal(SIGINT, on_x11_sig);
 	signal(SIGTERM, on_x11_sig);
@@ -877,6 +985,7 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 
 	ctx.gc = xcb_generate_id(ctx.conn);
 	xcb_create_gc(ctx.conn, ctx.gc, ctx.screen->root, 0, NULL);
+	ctx.cursor = curve_x11_load_left_ptr_cursor(ctx.conn, ctx.screen->root);
 
 	/* Create popover override-redirect window with XCB_BACK_PIXMAP_NONE
 	 * so X11 never flashes a solid dark square on map or resize! */
@@ -891,6 +1000,7 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 	xcb_create_window(ctx.conn, XCB_COPY_FROM_PARENT, ctx.pop_win, ctx.screen->root,
 	                  10, 46, 300, 300, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
 	                  ctx.screen->root_visual, pop_mask, pop_vals);
+	curve_x11_apply_window_cursor(ctx.conn, ctx.pop_win, ctx.cursor);
 
 	/* Create dock override-redirect corner window (shaped + wallpaper-sampled) */
 	if (opts->daemon_mode || opts->dock_only) {
@@ -917,8 +1027,11 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 		                  DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE, 0,
 		                  XCB_WINDOW_CLASS_INPUT_OUTPUT, ctx.screen->root_visual,
 		                  dock_mask, dock_vals);
+		curve_x11_apply_window_cursor(ctx.conn, ctx.dock_win, ctx.cursor);
 		x11_dock_render(&ctx);
 	}
+
+	ctx.wm_sub_fd = ipc_wm_subscribe();
 
 	if (opts->initial_view != VIEW_NONE) {
 		shell_state_open_view(st, opts->initial_view);
@@ -949,16 +1062,26 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 		if (st->want_dock_redraw && ctx.dock_win)
 			x11_dock_render(&ctx);
 
-		struct pollfd fds[2];
+		struct pollfd fds[3];
 		nfds_t nfds = 1;
+		int listen_idx = -1;
+		int sub_idx = -1;
 		fds[0].fd = xfd;
 		fds[0].events = POLLIN;
 		fds[0].revents = 0;
 		if (opts->listen_fd >= 0) {
-			fds[1].fd = opts->listen_fd;
-			fds[1].events = POLLIN;
-			fds[1].revents = 0;
-			nfds = 2;
+			listen_idx = (int)nfds;
+			fds[nfds].fd = opts->listen_fd;
+			fds[nfds].events = POLLIN;
+			fds[nfds].revents = 0;
+			nfds++;
+		}
+		if (ctx.wm_sub_fd >= 0) {
+			sub_idx = (int)nfds;
+			fds[nfds].fd = ctx.wm_sub_fd;
+			fds[nfds].events = POLLIN;
+			fds[nfds].revents = 0;
+			nfds++;
 		}
 
 		int poll_ms = (ctx.dock_mapped && (st->dock_expanded || st->dock_rearm_leave)) ? 60 : 500;
@@ -980,13 +1103,17 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 			ctx.quit = true;
 			break;
 		}
-		if (nfds == 2 && (fds[1].revents & POLLIN)) {
+		if (listen_idx >= 0 && (fds[listen_idx].revents & POLLIN)) {
 			accept_ipc_client_x11(&ctx);
+		}
+		if (sub_idx >= 0 && (fds[sub_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+			drain_wm_sub_x11(&ctx);
 		}
 		x11_poll_expanded_dock(&ctx);
 		check_bg_updates_x11(&ctx);
 	}
 
+	if (ctx.wm_sub_fd >= 0) close(ctx.wm_sub_fd);
 	x11_pop_hide(&ctx);
 	free(ctx.pop_pixels);
 	free(ctx.pop_bg);
@@ -995,6 +1122,7 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 	if (ctx.back_pmap) xcb_free_pixmap(ctx.conn, ctx.back_pmap);
 	if (ctx.dock_win) xcb_destroy_window(ctx.conn, ctx.dock_win);
 	if (ctx.pop_win) xcb_destroy_window(ctx.conn, ctx.pop_win);
+	if (ctx.cursor != XCB_NONE) xcb_free_cursor(ctx.conn, ctx.cursor);
 	xcb_free_gc(ctx.conn, ctx.gc);
 	if (ctx.keysyms) xcb_key_symbols_free(ctx.keysyms);
 	xcb_disconnect(ctx.conn);

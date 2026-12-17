@@ -7,13 +7,19 @@
 #include "../src/ui_draw.h"
 #include "../src/views.h"
 #include "../src/wallpapers.h"
+#include "../src/xcursor_file.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
 
 static void test_calendar_math(void)
 {
@@ -445,6 +451,128 @@ static void test_dock_click_outside_orbs_collapses(void)
 	printf("PASS: test_dock_click_outside_orbs_collapses\n");
 }
 
+static void test_ws_autoclose_shortcuts_and_xcursor(void)
+{
+	/* 1. Only search-box popovers grab X11 keyboard */
+	assert(view_needs_text_input(VIEW_APP_MENU) == true);
+	assert(view_needs_text_input(VIEW_WALLPAPER) == true);
+	assert(view_needs_text_input(VIEW_CALENDAR) == false);
+	assert(view_needs_text_input(VIEW_QUICK_SETTINGS) == false);
+	assert(view_needs_text_input(VIEW_WINDOW_MENU) == false);
+	assert(view_needs_text_input(VIEW_NONE) == false);
+
+	/* 2. WM JSON status push parser + auto-close open popover & dock on workspace switch */
+	int ws = 0;
+	bool has_th = false, th_light = false;
+	assert(ipc_wm_parse_json_push(
+		"{\"backend\":\"wayland\",\"ws\":2,\"theme\":\"light\",\"window_count\":1}",
+		&ws, &has_th, &th_light));
+	assert(ws == 2 && has_th == true && th_light == true);
+
+	shell_state_t st;
+	shell_state_init(&st);
+	shell_state_open_view(&st, VIEW_APP_MENU);
+	st.wm.ws = 1;
+	st.dock_expanded = true;
+	st.want_dismiss = false;
+
+	/* Same workspace update does NOT dismiss open menu */
+	shell_on_wm_ws_update(&st, 1, false, false);
+	assert(st.want_dismiss == false);
+	assert(st.dock_expanded == true);
+
+	/* Switching to Workspace 2 immediately dismisses open menu and collapses dock */
+	shell_on_wm_ws_update(&st, 2, true, true);
+	assert(st.wm.ws == 2);
+	assert(st.wm.theme_light == true);
+	assert(st.want_dismiss == true);
+	assert(st.dock_expanded == false);
+
+	/* 3. Global WM shortcut forwarding while App Menu / Wallpaper Picker holds keyboard */
+	char tmpdir[] = "/tmp/curve-shell-ws-XXXXXX";
+	assert(mkdtemp(tmpdir) != NULL);
+	char sock_path[256];
+	snprintf(sock_path, sizeof(sock_path), "%s/curvewm-x11.sock", tmpdir);
+
+	int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(lfd >= 0);
+	struct sockaddr_un sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sock_path);
+	assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	assert(listen(lfd, 4) == 0);
+
+	shell_state_open_view(&st, VIEW_APP_MENU);
+	st.want_dismiss = false;
+
+	/* Alt+S inside App Menu transitions directly to Quick Settings without trapping */
+	assert(shell_handle_global_shortcut(&st, XKB_KEY_s, 39, true, false, false, true, false));
+	assert(st.want_open_view == VIEW_QUICK_SETTINGS);
+	st.want_open_view = VIEW_NONE;
+
+	/* Alt+M inside App Menu toggles it closed */
+	assert(shell_handle_global_shortcut(&st, XKB_KEY_m, 58, true, false, false, true, false));
+	assert(st.want_dismiss == true);
+	st.want_dismiss = false;
+
+	/* Dry-run check for Ctrl+K and Alt+Enter */
+	assert(shell_handle_global_shortcut(&st, XKB_KEY_k, 45, false, true, false, true, true));
+	assert(st.want_dismiss == true);
+	st.want_dismiss = false;
+	assert(shell_handle_global_shortcut(&st, XKB_KEY_Return, 36, true, false, false, true, true));
+	assert(st.want_dismiss == true);
+	st.want_dismiss = false;
+
+	/* Fork tiny mock responder for ipc_wm_send_cmd("ws 2") when Alt+2 fires */
+	setenv("CURVEWM_SOCK", sock_path, 1);
+	fflush(stdout);
+	pid_t cpid = fork();
+	assert(cpid >= 0);
+	if (cpid == 0) {
+		for (int t = 0; t < 50; t++) {
+			int afd = accept(lfd, NULL, NULL);
+			if (afd >= 0) {
+				char rbuf[64] = {0};
+				ssize_t n = read(afd, rbuf, sizeof(rbuf) - 1);
+				if (n > 0 && strncmp(rbuf, "ws 2", 4) == 0) {
+					ssize_t wr = write(afd, "OK\n", 3);
+					(void)wr;
+					close(afd);
+					_exit(0);
+				}
+				close(afd);
+				_exit(2);
+			}
+			struct timespec ts = { 0, 5000000L };
+			nanosleep(&ts, NULL);
+		}
+		_exit(1);
+	}
+
+	assert(shell_handle_global_shortcut(&st, XKB_KEY_2, 11, true, false, false, true, false));
+	assert(st.want_dismiss == true);
+	assert(st.wm.ws == 2);
+	int wstatus = 0;
+	waitpid(cpid, &wstatus, 0);
+	assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+	unsetenv("CURVEWM_SOCK");
+	close(lfd);
+	unlink(sock_path);
+	rmdir(tmpdir);
+
+	/* 4. Built-in Xcursor arrow fallback & parser sanity */
+	for (int y = 0; y < 16; y++) {
+		assert((CURVE_ARROW16_FILL[y] & CURVE_ARROW16_MASK[y]) == CURVE_ARROW16_FILL[y]);
+	}
+	assert(curve_xcur_theme_name_safe("Adwaita") == true);
+	assert(curve_xcur_theme_name_safe("../bad") == false);
+
+	shell_state_fini(&st);
+	printf("PASS: test_ws_autoclose_shortcuts_and_xcursor\n");
+}
+
 int main(void)
 {
 	test_calendar_math();
@@ -455,6 +583,7 @@ int main(void)
 	test_zero_shadow_and_collapsed_minihub_dock();
 	test_recursive_wallpaper_scanner_and_thumbs();
 	test_dock_click_outside_orbs_collapses();
-	printf("ALL CURVE-SHELL 0.2.1 UNIT TESTS PASSED\n");
+	test_ws_autoclose_shortcuts_and_xcursor();
+	printf("ALL CURVE-SHELL 0.2.2 UNIT TESTS PASSED\n");
 	return 0;
 }

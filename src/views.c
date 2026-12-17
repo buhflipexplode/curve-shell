@@ -10,6 +10,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 #ifndef M_PI
@@ -133,6 +134,238 @@ const char *shell_view_to_name(shell_view_t v)
 	case VIEW_WALLPAPER:      return "wallpaper";
 	default:                  return "none";
 	}
+}
+
+bool view_needs_text_input(shell_view_t v)
+{
+	return (v == VIEW_APP_MENU || v == VIEW_WALLPAPER);
+}
+
+void shell_on_wm_ws_update(shell_state_t *st, int new_ws,
+                           bool has_theme, bool theme_light)
+{
+	if (!st) return;
+	if (has_theme && st->wm.theme_light != theme_light) {
+		st->wm.theme_light = theme_light;
+		st->want_dock_redraw = true;
+		if (st->active_view != VIEW_NONE)
+			st->want_redraw = true;
+	}
+	if (new_ws >= 1 && new_ws <= 10) {
+		if (st->wm.ws >= 1 && st->wm.ws != new_ws) {
+			if (st->active_view != VIEW_NONE)
+				st->want_dismiss = true;
+			if (st->dock_expanded)
+				dock_collapse(st, false);
+		}
+		st->wm.ws = new_ws;
+	}
+}
+
+static void shell_spawn_palette(bool is_x11)
+{
+	if (access("/usr/bin/curve-palette", X_OK) == 0) {
+		ipc_spawn_cmd("/usr/bin/curve-palette");
+		return;
+	}
+	const char *menu = getenv(is_x11 ? "CURVEWM_X11_MENU" : "MENU");
+	if (!menu || !*menu) menu = getenv("MENU");
+	if (is_x11 && (!menu || !*menu ||
+	    strcmp(menu, "fuzzel") == 0 || strcmp(menu, "wofi") == 0 ||
+	    strcmp(menu, "tofi") == 0 || strcmp(menu, "bemenu-wayland") == 0)) {
+		menu = "dmenu_run";
+	} else if (!menu || !*menu) {
+		menu = "fuzzel";
+	}
+	ipc_spawn_cmd(menu);
+}
+
+static void shell_spawn_terminal(bool is_x11)
+{
+	const char *term = getenv(is_x11 ? "CURVEWM_X11_TERMINAL" : "TERMINAL");
+	if (!term || !*term) term = getenv("TERMINAL");
+	if (is_x11 && (!term || !*term ||
+	    strcmp(term, "foot") == 0 || strcmp(term, "footclient") == 0)) {
+		term = "st";
+	} else if (!term || !*term) {
+		term = "foot";
+	}
+	ipc_spawn_cmd(term);
+}
+
+bool shell_handle_global_shortcut(shell_state_t *st, uint32_t keysym,
+                                  uint8_t keycode, bool mod_alt,
+                                  bool mod_ctrl, bool mod_shift,
+                                  bool is_x11, bool dry_run)
+{
+	if (!st) return false;
+
+	/* Media, volume, brightness, and screenshot keys */
+	switch (keysym) {
+	case XKB_KEY_XF86AudioRaiseVolume:
+		if (!dry_run) ipc_run_hotkey("vol-up", NULL);
+		return true;
+	case XKB_KEY_XF86AudioLowerVolume:
+		if (!dry_run) ipc_run_hotkey("vol-down", NULL);
+		return true;
+	case XKB_KEY_XF86AudioMute:
+		if (!dry_run) ipc_run_hotkey("vol-mute", NULL);
+		return true;
+	case XKB_KEY_XF86AudioMicMute:
+		if (!dry_run) ipc_run_hotkey("mic-mute", NULL);
+		return true;
+	case XKB_KEY_XF86AudioPlay:
+	case XKB_KEY_XF86AudioPause:
+		if (!dry_run) ipc_run_hotkey("media-play-pause", NULL);
+		return true;
+	case XKB_KEY_XF86AudioNext:
+		if (!dry_run) ipc_run_hotkey("media-next", NULL);
+		return true;
+	case XKB_KEY_XF86AudioPrev:
+		if (!dry_run) ipc_run_hotkey("media-prev", NULL);
+		return true;
+	case XKB_KEY_XF86MonBrightnessUp:
+		if (!dry_run) ipc_run_hotkey("bright-up", NULL);
+		return true;
+	case XKB_KEY_XF86MonBrightnessDown:
+		if (!dry_run) ipc_run_hotkey("bright-down", NULL);
+		return true;
+	case XKB_KEY_Print:
+	case XKB_KEY_Sys_Req:
+		if (!dry_run)
+			ipc_run_hotkey(mod_shift ? "screenshot-region" : "screenshot", NULL);
+		return true;
+	default:
+		break;
+	}
+
+	/* Ctrl+K command palette */
+	if (mod_ctrl && !mod_alt && !mod_shift &&
+	    (keysym == XKB_KEY_k || keysym == XKB_KEY_K || keycode == 45)) {
+		st->want_dismiss = true;
+		if (!dry_run) shell_spawn_palette(is_x11);
+		return true;
+	}
+
+	if (!mod_alt || mod_ctrl)
+		return false;
+
+	/* Alt+1..0 (switch workspace) / Alt+Shift+1..0 (move focused window to workspace) */
+	int ws_num = 0;
+	if (keycode >= 10 && keycode <= 18)
+		ws_num = (int)(keycode - 9);
+	else if (keycode == 19)
+		ws_num = 10;
+	else if (keysym >= XKB_KEY_1 && keysym <= XKB_KEY_9)
+		ws_num = (int)(keysym - XKB_KEY_1 + 1);
+	else if (keysym == XKB_KEY_0)
+		ws_num = 10;
+
+	if (ws_num >= 1 && ws_num <= 10) {
+		st->want_dismiss = true;
+		if (!dry_run) {
+			char cmd[32];
+			snprintf(cmd, sizeof(cmd), "%s %d", mod_shift ? "move-ws" : "ws", ws_num);
+			if (!ipc_wm_send_cmd(cmd, NULL, 0)) {
+				char scmd[64];
+				snprintf(scmd, sizeof(scmd), "curvewm-ctl %s %d",
+				         mod_shift ? "move-ws" : "ws", ws_num);
+				ipc_spawn_cmd(scmd);
+			}
+			st->wm.ws = mod_shift ? st->wm.ws : ws_num;
+		}
+		return true;
+	}
+
+	if (mod_shift) {
+		if (keysym == XKB_KEY_e || keysym == XKB_KEY_E || keycode == 26) {
+			st->want_dismiss = true;
+			if (!dry_run) ipc_run_logout("logout");
+			return true;
+		}
+		if (keysym == XKB_KEY_l || keysym == XKB_KEY_L || keycode == 46) {
+			st->want_dismiss = true;
+			if (!dry_run) ipc_run_hotkey("lock", NULL);
+			return true;
+		}
+		if (keysym == XKB_KEY_f || keysym == XKB_KEY_F || keycode == 41) {
+			st->want_dismiss = true;
+			if (!dry_run) ipc_wm_send_cmd("fullscreen", NULL, 0);
+			return true;
+		}
+		if (keysym == XKB_KEY_Return || keysym == XKB_KEY_KP_Enter ||
+		    keycode == 36 || keycode == 104) {
+			st->want_dismiss = true;
+			if (!dry_run) ipc_wm_send_cmd("focus master", NULL, 0);
+			return true;
+		}
+		if (keysym == XKB_KEY_ISO_Left_Tab || keysym == XKB_KEY_Tab || keycode == 23) {
+			st->want_dismiss = true;
+			if (!dry_run) ipc_wm_send_cmd("focus prev", NULL, 0);
+			return true;
+		}
+		return false;
+	}
+
+	switch (keysym) {
+	case XKB_KEY_Return:
+	case XKB_KEY_KP_Enter:
+		st->want_dismiss = true;
+		if (!dry_run) shell_spawn_terminal(is_x11);
+		return true;
+	case XKB_KEY_space:
+	case XKB_KEY_d:
+	case XKB_KEY_D:
+		st->want_dismiss = true;
+		if (!dry_run) shell_spawn_palette(is_x11);
+		return true;
+	case XKB_KEY_m:
+	case XKB_KEY_M:
+		if (st->active_view == VIEW_APP_MENU) {
+			st->want_dismiss = true;
+		} else if (!dry_run) {
+			st->want_open_view = VIEW_APP_MENU;
+		}
+		return true;
+	case XKB_KEY_s:
+	case XKB_KEY_S:
+		if (st->active_view == VIEW_QUICK_SETTINGS) {
+			st->want_dismiss = true;
+		} else if (!dry_run) {
+			st->want_open_view = VIEW_QUICK_SETTINGS;
+		}
+		return true;
+	case XKB_KEY_t:
+	case XKB_KEY_T:
+		st->want_dismiss = true;
+		if (!dry_run) ipc_wm_send_cmd("layout cycle", NULL, 0);
+		return true;
+	case XKB_KEY_j:
+	case XKB_KEY_J:
+	case XKB_KEY_Tab:
+	case XKB_KEY_ISO_Left_Tab:
+		st->want_dismiss = true;
+		if (!dry_run) ipc_wm_send_cmd("focus next", NULL, 0);
+		return true;
+	case XKB_KEY_k:
+	case XKB_KEY_K:
+		st->want_dismiss = true;
+		if (!dry_run) ipc_wm_send_cmd("focus prev", NULL, 0);
+		return true;
+	case XKB_KEY_q:
+	case XKB_KEY_Q:
+		st->want_dismiss = true;
+		if (!dry_run) ipc_wm_send_cmd("close", NULL, 0);
+		return true;
+	case XKB_KEY_f:
+	case XKB_KEY_F:
+		st->want_dismiss = true;
+		if (!dry_run) ipc_wm_send_cmd("maximize", NULL, 0);
+		return true;
+	default:
+		break;
+	}
+	return false;
 }
 
 bool shell_notify_outside_dismiss(shell_state_t *st)

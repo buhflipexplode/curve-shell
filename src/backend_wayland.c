@@ -101,9 +101,12 @@ typedef struct wl_ctx {
 	int ptr_x;
 	int ptr_y;
 
-	/* Background theme/output watcher */
+	/* Background theme/output watcher & live curvewm subscribe stream */
 	uint64_t last_bg_poll_ms;
 	time_t last_theme_mtime;
+	int wm_sub_fd;
+	char wm_sub_buf[8192];
+	size_t wm_sub_len;
 
 	shell_state_t *st;
 	const ui_fonts_t *fonts;
@@ -730,6 +733,17 @@ static void on_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
 
 	uint32_t kc = key + 8;
 	xkb_keysym_t sym = xkb_state_key_get_one_sym(ctx->xkb_state, kc);
+	bool mod_alt = xkb_state_mod_name_is_active(
+		ctx->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0;
+	bool mod_ctrl = xkb_state_mod_name_is_active(
+		ctx->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+	bool mod_shift = xkb_state_mod_name_is_active(
+		ctx->xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
+	if (shell_handle_global_shortcut(ctx->st, (uint32_t)sym,
+	                                 (uint8_t)(kc <= 255 ? kc : 0),
+	                                 mod_alt, mod_ctrl, mod_shift, false, false)) {
+		return;
+	}
 	char utf8[16] = "";
 	xkb_state_key_get_utf8(ctx->xkb_state, kc, utf8, sizeof(utf8));
 	view_key_event(ctx->st, (uint32_t)sym, utf8);
@@ -835,12 +849,60 @@ static const struct wl_registry_listener REG_LISTENER = {
 	.global_remove = on_reg_remove,
 };
 
+static void drain_wm_sub_wl(wl_ctx_t *ctx)
+{
+	if (ctx->wm_sub_fd < 0) return;
+	for (;;) {
+		if (ctx->wm_sub_len + 1 >= sizeof(ctx->wm_sub_buf))
+			ctx->wm_sub_len = 0;
+		ssize_t n = read(ctx->wm_sub_fd, ctx->wm_sub_buf + ctx->wm_sub_len,
+		                 sizeof(ctx->wm_sub_buf) - 1 - ctx->wm_sub_len);
+		if (n > 0) {
+			ctx->wm_sub_len += (size_t)n;
+			ctx->wm_sub_buf[ctx->wm_sub_len] = '\0';
+			char *start = ctx->wm_sub_buf;
+			char *nl;
+			while ((nl = strchr(start, '\n')) != NULL) {
+				*nl = '\0';
+				int new_ws = 0;
+				bool has_th = false, th_light = false;
+				if (ipc_wm_parse_json_push(start, &new_ws, &has_th, &th_light)) {
+					shell_on_wm_ws_update(ctx->st, new_ws, has_th, th_light);
+				}
+				start = nl + 1;
+			}
+			size_t rem = strlen(start);
+			if (rem > 0 && start != ctx->wm_sub_buf)
+				memmove(ctx->wm_sub_buf, start, rem);
+			ctx->wm_sub_len = rem;
+			ctx->wm_sub_buf[rem] = '\0';
+		} else if (n == 0) {
+			close(ctx->wm_sub_fd);
+			ctx->wm_sub_fd = -1;
+			ctx->wm_sub_len = 0;
+			break;
+		} else {
+			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+				close(ctx->wm_sub_fd);
+				ctx->wm_sub_fd = -1;
+				ctx->wm_sub_len = 0;
+			}
+			break;
+		}
+	}
+}
+
 static void check_bg_updates_wl(wl_ctx_t *ctx)
 {
 	uint64_t now = shell_now_ms();
 	if (now - ctx->last_bg_poll_ms < 1000ULL)
 		return;
 	ctx->last_bg_poll_ms = now;
+
+	if (ctx->wm_sub_fd < 0) {
+		ctx->wm_sub_fd = ipc_wm_subscribe();
+		ctx->wm_sub_len = 0;
+	}
 
 	bool need_wm_poll = false;
 	int out_cnt = 0;
@@ -906,6 +968,7 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 	ctx.st = st;
 	ctx.fonts = fonts;
 	ctx.opts = opts;
+	ctx.wm_sub_fd = -1;
 
 	signal(SIGINT, on_wl_sig);
 	signal(SIGTERM, on_wl_sig);
@@ -931,6 +994,8 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 
 	if (opts->daemon_mode || opts->dock_only)
 		dock_create_wl(&ctx);
+
+	ctx.wm_sub_fd = ipc_wm_subscribe();
 
 	if (opts->initial_view != VIEW_NONE) {
 		shell_state_open_view(st, opts->initial_view);
@@ -977,16 +1042,26 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 		if (ctx.quit) break;
 		wl_display_flush(ctx.display);
 
-		struct pollfd fds[2];
+		struct pollfd fds[3];
 		nfds_t nfds = 1;
+		int listen_idx = -1;
+		int sub_idx = -1;
 		fds[0].fd = wl_fd;
 		fds[0].events = POLLIN;
 		fds[0].revents = 0;
 		if (opts->listen_fd >= 0) {
-			fds[1].fd = opts->listen_fd;
-			fds[1].events = POLLIN;
-			fds[1].revents = 0;
-			nfds = 2;
+			listen_idx = (int)nfds;
+			fds[nfds].fd = opts->listen_fd;
+			fds[nfds].events = POLLIN;
+			fds[nfds].revents = 0;
+			nfds++;
+		}
+		if (ctx.wm_sub_fd >= 0) {
+			sub_idx = (int)nfds;
+			fds[nfds].fd = ctx.wm_sub_fd;
+			fds[nfds].events = POLLIN;
+			fds[nfds].revents = 0;
+			nfds++;
 		}
 
 		int pr = poll(fds, nfds, 500);
@@ -1008,12 +1083,16 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 			ctx.quit = true;
 			break;
 		}
-		if (nfds == 2 && (fds[1].revents & POLLIN)) {
+		if (listen_idx >= 0 && (fds[listen_idx].revents & POLLIN)) {
 			accept_ipc_client(&ctx);
+		}
+		if (sub_idx >= 0 && (fds[sub_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+			drain_wm_sub_wl(&ctx);
 		}
 		check_bg_updates_wl(&ctx);
 	}
 
+	if (ctx.wm_sub_fd >= 0) close(ctx.wm_sub_fd);
 	pop_destroy(&ctx);
 	dock_destroy_wl(&ctx);
 	for (int i = 0; i < MAX_WL_OUTPUTS; i++) {

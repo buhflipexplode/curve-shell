@@ -70,6 +70,9 @@ void ipc_wm_status_parse(const char *kv_text, wm_status_t *st);
 bool ipc_wm_get_status(wm_status_t *st);
 bool ipc_wm_send_cmd(const char *cmd, char *reply, size_t reply_cap);
 bool ipc_wm_app_is_running(const wm_status_t *st, const char *app_id);
+int  ipc_wm_subscribe(void);
+bool ipc_wm_parse_json_push(const char *json, int *out_ws,
+                            bool *has_theme, bool *out_theme_light);
 
 /* curve-shell daemon UNIX socket ($XDG_RUNTIME_DIR/curve-shell.sock) */
 void ipc_shell_socket_path(char *out, size_t cap);
