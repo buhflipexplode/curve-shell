@@ -1,0 +1,55 @@
+.\" SPDX-License-Identifier: 0BSD
+.Dd December 17, 2026
+.Dt CURVE-PALETTE 1
+.Os Curve Linux
+.Sh NAME
+.Nm curve-palette
+.Nd unified desktop command palette for Curve Linux
+.Sh SYNOPSIS
+.Nm
+.Op Fl -list
+.Op Fl h | -help
+.Op Fl v | -version
+.Sh DESCRIPTION
+.Nm
+launches a searchable desktop command palette wrapping
+.Xr fuzzel 1
+on Wayland or
+.Xr dmenu 1
+on X11, styled in the Curve Linux Matte Dark or Daylight Paper palette
+with Pebble 1.1.0 icons.
+.Pp
+Entries combine installed
+.Pa .desktop
+applications with categorized
+.Cm WORKSPACE ,
+.Cm WM ,
+.Cm NET ,
+.Cm MEDIA ,
+and
+.Cm POWER
+actions invoking
+.Xr curvewm-ctl 1 ,
+.Xr curve-shell 1 ,
+.Xr curvenet 1 ,
+.Xr curve-hotkey 1 ,
+.Xr curve-logout 1 ,
+and
+.Xr makoctl 1 .
+.Sh OPTIONS
+.Bl -tag -width "--version"
+.It Fl -list
+Print all command palette entries to standard output and exit.
+.It Fl v , -version
+Print version information and exit.
+.It Fl h , -help
+Print usage summary and exit.
+.El
+.Sh SEE ALSO
+.Xr curve-shell 1 ,
+.Xr curvenet 1 ,
+.Xr curvewm 1 ,
+.Xr dmenu 1 ,
+.Xr fuzzel 1
+.Sh AUTHORS
+.An buhflipexplode Aq Mt buhflipexplode@proton.me

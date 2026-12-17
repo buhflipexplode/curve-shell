@@ -1,0 +1,113 @@
+.\" SPDX-License-Identifier: 0BSD
+.Dd December 17, 2026
+.Dt CURVE-SHELL 1
+.Os Curve Linux
+.Sh NAME
+.Nm curve-shell
+.Nd lightweight desktop shell popovers and radial corner dock for Curve Linux
+.Sh SYNOPSIS
+.Nm
+.Op Fl -daemon
+.Op Fl -app-menu
+.Op Fl -window-menu
+.Op Fl -calendar
+.Op Fl -quick-settings
+.Op Fl -dock
+.Op Fl -toggle Ar view
+.Op Fl -hide
+.Op Fl -quit
+.Op Fl -theme Cm dark | light
+.Op Fl -render-proof Ar dir
+.Op Fl h | -help
+.Op Fl v | -version
+.Sh DESCRIPTION
+.Nm
+is a lightweight, zero-toolkit 0BSD C desktop shell companion for
+.Xr curvewm 1
+and
+.Xr curvewm-x11 1 .
+It renders anti-aliased popovers and an auto-hidden bottom-right radial
+hot-corner dock directly with
+.Sy pixman-1
+and
+.Sy fcft
+using the Curve Linux Matte Dark and Daylight Paper palettes and
+Pebble 1.1.0 icon glyphs on both Wayland
+.Pq wlr-layer-shell-v1
+and X11
+.Pq XCB .
+.Sh OPTIONS
+.Bl -tag -width "--render-proof dir"
+.It Fl -daemon
+Start the resident daemon listening on
+.Pa $XDG_RUNTIME_DIR/curve-shell.sock
+and keep the bottom-right radial hot-corner dock active.
+Subsequent CLI invocations toggle popovers instantaneously via the socket.
+.It Fl -app-menu
+Toggle or display the 340px App Menu popover with live keyboard search,
+a 2-column grid of
+.Pa .desktop
+application cards, kernel release footer, and All Commands button.
+.It Fl -window-menu
+Toggle or display the 184px Window Actions dropdown querying
+.Xr curvewm-ctl 1
+for Maximize/Restore, Minimize, Full Screen, Float/Resize, and Close.
+.It Fl -calendar
+Toggle or display the 288px local-time Calendar popover with Monday-Sunday
+month navigation and timezone footer.
+.It Fl -quick-settings
+Toggle or display the 300px Control Center featuring the user session power
+pill
+.Pq via Xr curve-logout 1 ,
+2x3 Quick Toggle tiles
+.Pq Wi-Fi, Bluetooth, Firewall, Quiet/DND, Auto-Tile, Theme ,
+and interactive Volume and Brightness sliders
+.Pq via Xr curve-hotkey 1
+with wallpaper scrim fallback.
+.It Fl -dock
+Run only the bottom-right Quadrant-2 radial hot-corner dock.
+.It Fl -toggle Ar view
+Toggle a named view
+.Pq Cm app-menu , Cm window-menu , Cm calendar , No or Cm quick-settings .
+.It Fl -hide
+Dismiss any open popover in the active daemon.
+.It Fl -quit
+Shut down the active daemon cleanly.
+.It Fl -theme Cm dark | light
+Override the palette theme instead of following
+.Xr curvewm-ctl 1 .
+.It Fl -render-proof Ar dir
+Render headless PNG visual proofs of every popover and the radial dock
+into
+.Ar dir .
+.It Fl v , -version
+Print version information and exit.
+.It Fl h , -help
+Print usage summary and exit.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width "XDG_RUNTIME_DIR"
+.It Ev XDG_RUNTIME_DIR
+Directory containing
+.Pa curve-shell.sock ,
+.Pa curvewm.sock ,
+and
+.Pa curvewm-x11.sock .
+.It Ev WAYLAND_DISPLAY
+Selects the Wayland
+.Pq wlr-layer-shell-v1
+backend when set.
+.It Ev DISPLAY
+Selects the X11
+.Pq XCB
+backend when
+.Ev WAYLAND_DISPLAY
+is unset.
+.El
+.Sh SEE ALSO
+.Xr curve-palette 1 ,
+.Xr curvenet 1 ,
+.Xr curvewm 1 ,
+.Xr curvewm-x11 1
+.Sh AUTHORS
+.An buhflipexplode Aq Mt buhflipexplode@proton.me

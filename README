@@ -1,0 +1,50 @@
+curve-shell
+===========
+
+Zero-toolkit 0BSD desktop shell overlays and command palette for Curve Linux,
+supporting both Wayland (wlr-layer-shell-v1) and X11 (XCB) with a shared
+pixman-1 and fcft rendering engine using Pebble 1.1.0 icon glyphs.
+
+Components
+----------
+
+- curve-shell: Resident daemon ($XDG_RUNTIME_DIR/curve-shell.sock) and direct
+  CLI popover helper providing:
+  * App Menu (340px, live keyboard search, 2-column .desktop app card grid,
+    kernel release footer, All Commands launcher)
+  * Window Actions dropdown (184px, Maximize/Restore, Minimize, Full Screen,
+    Float/Resize, Close via curvewm-ctl)
+  * Calendar popover (288px, pure C localtime_r Mon-Sun month grid,
+    Prev/Today/Next controls, timezone footer)
+  * Quick Settings / Control Center (300px, user session power pill via
+    curve-logout, 2x3 toggle tiles for Wi-Fi, Bluetooth, Firewall, Quiet/DND,
+    Auto-Tile, and Theme, plus Volume and Brightness sliders via curve-hotkey
+    with wallpaper scrim fallback)
+  * Bottom-Right Radial Hot-Corner Dock (18px coral corner cue expanding into
+    a 152px translucent quarter-circle orbital fan with mouse-wheel rotation
+    and live running/focused window indicators)
+
+- curve-palette: Unified command palette wrapping fuzzel (Wayland) or dmenu
+  (X11) combining .desktop applications with WORKSPACE, WM, NET, MEDIA, and
+  POWER actions.
+
+Themes
+------
+
+- Matte Dark (default): #181416 background, #211B1E surface, #2B2327 hover,
+  #32282B border, #F5ECEE primary text, #B0A0A5 secondary text, and #EA8383
+  coral accent with #181416 dark charcoal text on solid coral (WCAG AAA).
+- Daylight Paper (automatic when curvewm theme is light).
+
+Build and Test
+--------------
+
+  bmake
+  bmake check
+  bmake PREFIX=/usr DESTDIR=/path/to/pkgdir install
+
+License
+-------
+
+0BSD (see COPYING). The bundled wlr-layer-shell-unstable-v1.xml protocol
+definition is MIT-licensed.

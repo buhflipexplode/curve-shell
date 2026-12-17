@@ -1,0 +1,253 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+#
+# curve-palette - Unified Kerno-inspired Command Palette for Curve Linux.
+# Wraps fuzzel --dmenu (Wayland) or dmenu (X11) combining .desktop apps
+# and categorized WORKSPACE, WM, NET, MEDIA, and POWER actions.
+set -eu
+
+VERSION="0.1.0"
+
+usage() {
+	cat <<'EOF'
+Usage: curve-palette [--list | -h | --help | -v | --version]
+
+Unified command palette for Curve Linux (Wayland fuzzel / X11 dmenu).
+Combines installed .desktop applications with WORKSPACE, WM, NET, MEDIA,
+and POWER actions styled with Pebble icons.
+EOF
+}
+
+# Pebble 1.1.0 icons via octal UTF-8 escapes
+ic_search=$(printf '\356\200\213')   # U+E00B search
+ic_app=$(printf '\356\200\214')      # U+E00C app-grid
+ic_term=$(printf '\356\204\260')     # U+E130 app-terminal
+ic_ws=$(printf '\356\200\240')       # U+E020 ws-active
+ic_layout=$(printf '\356\200\272')   # U+E03A layout-master
+ic_max=$(printf '\356\200\260')      # U+E030 win-maximize
+ic_min=$(printf '\356\200\257')      # U+E02F win-minimize
+ic_full=$(printf '\356\200\262')     # U+E032 win-fullscreen
+ic_float=$(printf '\356\200\264')    # U+E034 win-floating
+ic_close=$(printf '\356\200\256')    # U+E02E win-close
+ic_theme=$(printf '\356\202\253')    # U+E0AB dark-mode
+ic_wifi=$(printf '\356\201\245')     # U+E065 wifi-4
+ic_bt=$(printf '\356\201\251')       # U+E069 bluetooth
+ic_fw=$(printf '\356\204\233')       # U+E11B shield
+ic_dnd=$(printf '\356\203\202')      # U+E0C2 bell-off
+ic_play=$(printf '\356\201\212')     # U+E04A play
+ic_next=$(printf '\356\201\216')     # U+E04E next
+ic_prev=$(printf '\356\201\215')     # U+E04D prev
+ic_vol=$(printf '\356\201\203')      # U+E043 volume-high
+ic_mute=$(printf '\356\201\200')     # U+E040 volume-mute
+ic_lock=$(printf '\356\200\204')     # U+E004 lock
+ic_susp=$(printf '\356\200\202')     # U+E002 suspend
+ic_logout=$(printf '\356\200\206')   # U+E006 logout
+ic_reboot=$(printf '\356\200\201')   # U+E001 reboot
+ic_power=$(printf '\356\200\200')    # U+E000 power
+ic_cal=$(printf '\356\203\207')      # U+E0C7 calendar
+ic_set=$(printf '\356\200\210')      # U+E008 settings
+
+find_hotkey() {
+	if [ -x /usr/bin/curve-hotkey ]; then
+		echo /usr/bin/curve-hotkey
+	elif [ -x /usr/lib/curvewm/curve-hotkey ]; then
+		echo /usr/lib/curvewm/curve-hotkey
+	else
+		echo curve-hotkey
+	fi
+}
+
+find_term() {
+	if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v foot >/dev/null 2>&1; then
+		echo "foot -e"
+	elif command -v st >/dev/null 2>&1; then
+		echo "st -e"
+	else
+		echo "foot -e"
+	fi
+}
+
+# Emit tab-separated lines: "<display label>\t<shell command>"
+emit_desktop_apps() {
+	term_cmd=$(find_term)
+	seen_names="|"
+	for dir in "${HOME:-/nonexistent}/.local/share/applications" /usr/local/share/applications /usr/share/applications; do
+		[ -d "$dir" ] || continue
+		for f in "$dir"/*.desktop; do
+			[ -r "$f" ] || continue
+			in_entry=0
+			name=""
+			exec_line=""
+			nodisp=0
+			hidden=0
+			is_term=0
+			is_app=1
+			while IFS= read -r line || [ -n "$line" ]; do
+				case "$line" in
+				"[Desktop Entry]") in_entry=1; continue ;;
+				"["*) in_entry=0; continue ;;
+				esac
+				[ "$in_entry" -eq 1 ] || continue
+				case "$line" in
+				Type=*) [ "${line#Type=}" = "Application" ] || is_app=0 ;;
+				Name=*) [ -z "$name" ] && name=${line#Name=} ;;
+				Exec=*) [ -z "$exec_line" ] && exec_line=${line#Exec=} ;;
+				NoDisplay=true|NoDisplay=TRUE) nodisp=1 ;;
+				Hidden=true|Hidden=TRUE) hidden=1 ;;
+				Terminal=true|Terminal=TRUE) is_term=1 ;;
+				esac
+			done <"$f"
+			[ "$is_app" -eq 1 ] && [ "$nodisp" -eq 0 ] && [ "$hidden" -eq 0 ] || continue
+			[ -n "$name" ] && [ -n "$exec_line" ] || continue
+			case "$seen_names" in
+			*"|$name|"*) continue ;;
+			esac
+			seen_names="${seen_names}${name}|"
+			# Strip standard desktop field codes (%f %F %u %U %i %c %k)
+			clean_exec=$(printf '%s' "$exec_line" | sed 's/ %[fFuUickdDnNvm]//g; s/%[fFuUickdDnNvm]//g')
+			if [ "$is_term" -eq 1 ]; then
+				clean_exec="$term_cmd $clean_exec"
+			fi
+			printf '%s  [APP] %s\t%s\n' "$ic_app" "$name" "$clean_exec"
+		done
+	done
+
+	# Built-in fallbacks when not already listed
+	case "$seen_names" in
+	*"|Terminal|"*) ;;
+	*) printf '%s  [APP] Terminal\tfoot\n' "$ic_term" ;;
+	esac
+}
+
+emit_all_entries() {
+	hk=$(find_hotkey)
+	term_cmd=$(find_term)
+
+	emit_desktop_apps
+
+	# WORKSPACE actions
+	ws=1
+	while [ "$ws" -le 10 ]; do
+		printf '%s  [WORKSPACE] Switch to Workspace %d\tcurvewm-ctl ws %d\n' "$ic_ws" "$ws" "$ws"
+		ws=$((ws + 1))
+	done
+	printf '%s  [WORKSPACE] Next Workspace\tcurvewm-ctl ws next\n' "$ic_ws"
+	printf '%s  [WORKSPACE] Previous Workspace\tcurvewm-ctl ws prev\n' "$ic_ws"
+	ws=1
+	while [ "$ws" -le 10 ]; do
+		printf '%s  [WORKSPACE] Move Window to Workspace %d\tcurvewm-ctl move-ws %d\n' "$ic_ws" "$ws" "$ws"
+		ws=$((ws + 1))
+	done
+
+	# WM actions
+	printf '%s  [WM] Cycle Layout Mode\tcurvewm-ctl layout cycle\n' "$ic_layout"
+	printf '%s  [WM] Layout: Tiled Master-Stack\tcurvewm-ctl layout master-stack\n' "$ic_layout"
+	printf '%s  [WM] Layout: Tiled Gapless\tcurvewm-ctl layout gapless\n' "$ic_layout"
+	printf '%s  [WM] Layout: Free Floating\tcurvewm-ctl layout floating\n' "$ic_float"
+	printf '%s  [WM] Toggle Maximize Window\tcurvewm-ctl maximize toggle\n' "$ic_max"
+	printf '%s  [WM] Minimize Window\tcurvewm-ctl minimize toggle\n' "$ic_min"
+	printf '%s  [WM] Toggle Full Screen\tcurvewm-ctl fullscreen toggle\n' "$ic_full"
+	printf '%s  [WM] Float / Resize Window\tcurvewm-ctl float-resize\n' "$ic_float"
+	printf '%s  [WM] Close Focused Window\tcurvewm-ctl close\n' "$ic_close"
+	printf '%s  [WM] Toggle Dark / Light Theme\tcurvewm-ctl theme toggle\n' "$ic_theme"
+	printf '%s  [WM] Open App Menu\tcurve-shell --app-menu\n' "$ic_app"
+	printf '%s  [WM] Open Calendar\tcurve-shell --calendar\n' "$ic_cal"
+	printf '%s  [WM] Open Quick Settings\tcurve-shell --quick-settings\n' "$ic_set"
+
+	# NET actions
+	printf '%s  [NET] Open Network Manager (netui)\t%s netui\n' "$ic_wifi" "$term_cmd"
+	printf '%s  [NET] Open Bluetooth Manager (bttui)\t%s bttui\n' "$ic_bt" "$term_cmd"
+	printf '%s  [NET] Toggle Wi-Fi Radio\tsh -c '\''if [ "$(curvenet radio wifi)" = "on" ]; then curvenet radio wifi off; else curvenet radio wifi on; fi'\''\n' "$ic_wifi"
+	printf '%s  [NET] Toggle Bluetooth Radio\tsh -c '\''if [ "$(curvenet radio bt)" = "on" ]; then curvenet radio bt off; else curvenet radio bt on; fi'\''\n' "$ic_bt"
+	printf '%s  [NET] Toggle Firewall (nftables)\tsh -c '\''if curvenet firewall status | grep -q "ON"; then doas -n curvenet firewall disable || curvenet firewall disable; else doas -n curvenet firewall enable || curvenet firewall enable; fi'\''\n' "$ic_fw"
+	printf '%s  [NET] Toggle Quiet / Do Not Disturb\tmakoctl mode -t do-not-disturb\n' "$ic_dnd"
+
+	# MEDIA actions
+	printf '%s  [MEDIA] Play / Pause\t%s media-play-pause\n' "$ic_play" "$hk"
+	printf '%s  [MEDIA] Next Track\t%s media-next\n' "$ic_next" "$hk"
+	printf '%s  [MEDIA] Previous Track\t%s media-prev\n' "$ic_prev" "$hk"
+	printf '%s  [MEDIA] Volume Up (+5%%)\t%s vol-up\n' "$ic_vol" "$hk"
+	printf '%s  [MEDIA] Volume Down (-5%%)\t%s vol-down\n' "$ic_vol" "$hk"
+	printf '%s  [MEDIA] Toggle Mute\t%s vol-mute\n' "$ic_mute" "$hk"
+	printf '%s  [MEDIA] Screenshot (Full Screen)\t%s screenshot\n' "$ic_app" "$hk"
+	printf '%s  [MEDIA] Screenshot (Region)\t%s screenshot-region\n' "$ic_app" "$hk"
+
+	# POWER actions
+	printf '%s  [POWER] Lock Screen\tcurve-logout lock\n' "$ic_lock"
+	printf '%s  [POWER] Suspend\tcurve-logout suspend\n' "$ic_susp"
+	printf '%s  [POWER] Logout Session\tcurve-logout logout\n' "$ic_logout"
+	printf '%s  [POWER] Restart\tcurve-logout reboot\n' "$ic_reboot"
+	printf '%s  [POWER] Power Off\tcurve-logout poweroff\n' "$ic_power"
+}
+
+if [ $# -gt 0 ]; then
+	case "$1" in
+	--list)
+		emit_all_entries | cut -f1
+		exit 0
+		;;
+	-v|--version)
+		printf 'curve-palette %s\n' "$VERSION"
+		exit 0
+		;;
+	-h|--help)
+		usage
+		exit 0
+		;;
+	*)
+		usage >&2
+		exit 1
+		;;
+	esac
+fi
+
+# Detect light/dark theme from curvewm-ctl if available
+is_light=0
+if command -v curvewm-ctl >/dev/null 2>&1; then
+	if curvewm-ctl status 2>/dev/null | grep -q '^theme=light$'; then
+		is_light=1
+	fi
+fi
+
+tmpfile=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/curve-palette.XXXXXX")
+trap 'rm -f "$tmpfile"' EXIT INT TERM
+emit_all_entries >"$tmpfile"
+
+choice=""
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v fuzzel >/dev/null 2>&1; then
+	if [ "$is_light" -eq 1 ]; then
+		choice=$(cut -f1 "$tmpfile" | fuzzel --dmenu \
+			--prompt="$ic_search  " \
+			--width=48 --lines=12 \
+			--background=ffffffff --text-color=181416ff \
+			--prompt-color=c85656ff --match-color=c85656ff \
+			--selection-color=e8dfe2ff --selection-text-color=181416ff \
+			--border-color=d9cdd1ff --border-width=1 --border-radius=12) || exit 0
+	else
+		choice=$(cut -f1 "$tmpfile" | fuzzel --dmenu \
+			--prompt="$ic_search  " \
+			--width=48 --lines=12 \
+			--background=181416f5 --text-color=f5eceeff \
+			--prompt-color=ea8383ff --match-color=ea8383ff \
+			--selection-color=2b2327ff --selection-text-color=f5eceeff \
+			--border-color=32282bff --border-width=1 --border-radius=12) || exit 0
+	fi
+elif [ -n "${DISPLAY:-}" ] && command -v dmenu >/dev/null 2>&1; then
+	if [ "$is_light" -eq 1 ]; then
+		choice=$(cut -f1 "$tmpfile" | dmenu -i -l 12 -p "$ic_search Palette:" \
+			-nb "#FFFFFF" -nf "#181416" -sb "#C85656" -sf "#FFFFFF") || exit 0
+	else
+		choice=$(cut -f1 "$tmpfile" | dmenu -i -l 12 -p "$ic_search Palette:" \
+			-nb "#181416" -nf "#F5ECEE" -sb "#EA8383" -sf "#181416") || exit 0
+	fi
+else
+	echo "curve-palette: requires fuzzel (Wayland) or dmenu (X11)" >&2
+	exit 1
+fi
+
+[ -n "$choice" ] || exit 0
+
+cmd=$(awk -F '\t' -v target="$choice" '$1 == target { print $2; exit }' "$tmpfile")
+[ -n "$cmd" ] || exit 0
+
+exec sh -c "$cmd" >/dev/null 2>&1

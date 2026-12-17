@@ -1,0 +1,685 @@
+/* SPDX-License-Identifier: 0BSD */
+#include "ipc.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pwd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static void safe_copy(char *dst, size_t cap, const char *src)
+{
+	if (!dst || cap == 0) return;
+	if (!src) {
+		dst[0] = '\0';
+		return;
+	}
+	size_t n = strlen(src);
+	if (n >= cap) n = cap - 1;
+	memcpy(dst, src, n);
+	dst[n] = '\0';
+}
+
+static bool path_is_socket(const char *path)
+{
+	struct stat st;
+	return path && *path && stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
+}
+
+bool ipc_find_wm_socket(char *out, size_t cap)
+{
+	const char *env = getenv("CURVEWM_SOCK");
+	if (env && path_is_socket(env)) {
+		safe_copy(out, cap, env);
+		return true;
+	}
+
+	const char *xdg = getenv("XDG_RUNTIME_DIR");
+	uid_t uid = getuid();
+	char cand[4][256];
+	int n = 0;
+
+	bool prefer_wl = getenv("WAYLAND_DISPLAY") != NULL;
+	if (prefer_wl) {
+		if (xdg && *xdg) {
+			snprintf(cand[n++], sizeof(cand[0]), "%s/curvewm.sock", xdg);
+			snprintf(cand[n++], sizeof(cand[0]), "%s/curvewm-x11.sock", xdg);
+		}
+		snprintf(cand[n++], sizeof(cand[0]), "/tmp/curvewm-%u.sock", (unsigned)uid);
+		snprintf(cand[n++], sizeof(cand[0]), "/tmp/curvewm-x11-%u.sock", (unsigned)uid);
+	} else {
+		if (xdg && *xdg) {
+			snprintf(cand[n++], sizeof(cand[0]), "%s/curvewm-x11.sock", xdg);
+			snprintf(cand[n++], sizeof(cand[0]), "%s/curvewm.sock", xdg);
+		}
+		snprintf(cand[n++], sizeof(cand[0]), "/tmp/curvewm-x11-%u.sock", (unsigned)uid);
+		snprintf(cand[n++], sizeof(cand[0]), "/tmp/curvewm-%u.sock", (unsigned)uid);
+	}
+
+	for (int i = 0; i < n; i++) {
+		if (path_is_socket(cand[i])) {
+			safe_copy(out, cap, cand[i]);
+			return true;
+		}
+	}
+	out[0] = '\0';
+	return false;
+}
+
+static bool unix_exchange(const char *sock_path, const char *req,
+                          char *reply, size_t reply_cap, bool multi_line)
+{
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) return false;
+
+	struct timeval tv = { .tv_sec = 0, .tv_usec = 300000 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+	struct sockaddr_un sun;
+	memset(&sun, 0, sizeof(sun));
+	sun.sun_family = AF_UNIX;
+	if (strlen(sock_path) >= sizeof(sun.sun_path)) {
+		close(fd);
+		return false;
+	}
+	safe_copy(sun.sun_path, sizeof(sun.sun_path), sock_path);
+
+	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
+		close(fd);
+		return false;
+	}
+
+	size_t rlen = strlen(req);
+	char sendbuf[512];
+	if (rlen + 2 >= sizeof(sendbuf)) {
+		close(fd);
+		return false;
+	}
+	memcpy(sendbuf, req, rlen);
+	if (rlen == 0 || sendbuf[rlen - 1] != '\n')
+		sendbuf[rlen++] = '\n';
+
+	ssize_t wr = write(fd, sendbuf, rlen);
+	if (wr != (ssize_t)rlen) {
+		close(fd);
+		return false;
+	}
+
+	if (reply && reply_cap > 0) {
+		size_t total = 0;
+		reply[0] = '\0';
+		while (total + 1 < reply_cap) {
+			ssize_t rd = read(fd, reply + total, reply_cap - 1 - total);
+			if (rd <= 0) break;
+			total += (size_t)rd;
+			reply[total] = '\0';
+			if (!multi_line) {
+				if (strchr(reply, '\n') != NULL) break;
+			} else {
+				if (strstr(reply, "\nEND\n") != NULL ||
+				    strncmp(reply, "END\n", 4) == 0)
+					break;
+			}
+		}
+	}
+	close(fd);
+	return true;
+}
+
+void ipc_wm_status_parse(const char *kv_text, wm_status_t *st)
+{
+	memset(st, 0, sizeof(*st));
+	st->ws = 1;
+	st->bar_height = 38;
+	st->bar_visible = true;
+	st->scrim = 28;
+	safe_copy(st->layout, sizeof(st->layout), "master-stack");
+	safe_copy(st->focused_app, sizeof(st->focused_app), "Desktop");
+	if (!kv_text || !*kv_text) return;
+
+	const char *p = kv_text;
+	while (*p) {
+		const char *nl = strchr(p, '\n');
+		size_t len = nl ? (size_t)(nl - p) : strlen(p);
+		if (len > 0 && p[len - 1] == '\r') len--;
+		if (len == 3 && memcmp(p, "END", 3) == 0) break;
+
+		const char *eq = memchr(p, '=', len);
+		if (eq) {
+			size_t klen = (size_t)(eq - p);
+			size_t vlen = len - klen - 1;
+			char key[48], val[512];
+			if (klen >= sizeof(key)) klen = sizeof(key) - 1;
+			if (vlen >= sizeof(val)) vlen = sizeof(val) - 1;
+			memcpy(key, p, klen);
+			key[klen] = '\0';
+			memcpy(val, eq + 1, vlen);
+			val[vlen] = '\0';
+
+			if (strcmp(key, "backend") == 0) {
+				safe_copy(st->backend, sizeof(st->backend), val);
+			} else if (strcmp(key, "ws") == 0) {
+				st->ws = atoi(val);
+				if (st->ws < 1) st->ws = 1;
+				if (st->ws > 10) st->ws = 10;
+			} else if (strcmp(key, "ws_occupied") == 0) {
+				st->ws_occupied = (uint32_t)strtoul(val, NULL, 10);
+			} else if (strcmp(key, "layout") == 0) {
+				safe_copy(st->layout, sizeof(st->layout), val);
+			} else if (strcmp(key, "theme") == 0) {
+				st->theme_light = (strcmp(val, "light") == 0);
+			} else if (strcmp(key, "scrim") == 0) {
+				st->scrim = atoi(val);
+				if (st->scrim < 0) st->scrim = 0;
+				if (st->scrim > 100) st->scrim = 100;
+			} else if (strcmp(key, "bar_height") == 0) {
+				int bh = atoi(val);
+				if (bh > 0 && bh < 120) st->bar_height = bh;
+			} else if (strcmp(key, "bar_visible") == 0) {
+				st->bar_visible = (atoi(val) != 0);
+			} else if (strcmp(key, "focused_id") == 0) {
+				st->focused_id = strtoull(val, NULL, 10);
+			} else if (strcmp(key, "focused_app") == 0) {
+				safe_copy(st->focused_app, sizeof(st->focused_app),
+				          val[0] ? val : "Desktop");
+			} else if (strcmp(key, "focused_title") == 0) {
+				safe_copy(st->focused_title, sizeof(st->focused_title), val);
+			} else if (strcmp(key, "focused_maximized") == 0) {
+				st->focused_maximized = (atoi(val) != 0);
+			} else if (strcmp(key, "focused_fullscreen") == 0) {
+				st->focused_fullscreen = (atoi(val) != 0);
+			} else if (strcmp(key, "focused_floating") == 0) {
+				st->focused_floating = (atoi(val) != 0);
+			} else if (strcmp(key, "focused_minimized") == 0) {
+				st->focused_minimized = (atoi(val) != 0);
+			} else if (strcmp(key, "window_count") == 0) {
+				st->window_count = atoi(val);
+			} else if (strcmp(key, "apps_running") == 0) {
+				safe_copy(st->apps_running, sizeof(st->apps_running), val);
+			}
+		}
+
+		if (!nl) break;
+		p = nl + 1;
+	}
+}
+
+bool ipc_wm_get_status(wm_status_t *st)
+{
+	char sock[256];
+	char buf[4096];
+	ipc_wm_status_parse("", st);
+	if (!ipc_find_wm_socket(sock, sizeof(sock)))
+		return false;
+	if (!unix_exchange(sock, "status", buf, sizeof(buf), true))
+		return false;
+	ipc_wm_status_parse(buf, st);
+	st->connected = true;
+	return true;
+}
+
+bool ipc_wm_send_cmd(const char *cmd, char *reply, size_t reply_cap)
+{
+	char sock[256];
+	char tmp[256];
+	if (!ipc_find_wm_socket(sock, sizeof(sock)))
+		return false;
+	char *rb = reply ? reply : tmp;
+	size_t rc = reply ? reply_cap : sizeof(tmp);
+	if (!unix_exchange(sock, cmd, rb, rc, false))
+		return false;
+	return strncmp(rb, "OK", 2) == 0;
+}
+
+bool ipc_wm_app_is_running(const wm_status_t *st, const char *app_id)
+{
+	if (!st || !app_id || !*app_id || !st->apps_running[0])
+		return false;
+	const char *p = st->apps_running;
+	size_t alen = strlen(app_id);
+	while (*p) {
+		while (*p == ',' || *p == ' ') p++;
+		const char *end = p;
+		while (*end && *end != ',') end++;
+		size_t tlen = (size_t)(end - p);
+		while (tlen > 0 && p[tlen - 1] == ' ') tlen--;
+		if (tlen == alen && strncasecmp(p, app_id, alen) == 0)
+			return true;
+		p = end;
+	}
+	return false;
+}
+
+void ipc_shell_socket_path(char *out, size_t cap)
+{
+	const char *xdg = getenv("XDG_RUNTIME_DIR");
+	if (xdg && *xdg) {
+		snprintf(out, cap, "%s/curve-shell.sock", xdg);
+	} else {
+		snprintf(out, cap, "/tmp/curve-shell-%u.sock", (unsigned)getuid());
+	}
+}
+
+int ipc_shell_listen(void)
+{
+	char path[256];
+	ipc_shell_socket_path(path, sizeof(path));
+
+	/* Check if another daemon is already alive on this socket */
+	char probe[64];
+	if (path_is_socket(path) && unix_exchange(path, "ping", probe, sizeof(probe), false)) {
+		return -2; /* already running */
+	}
+	unlink(path);
+
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0) return -1;
+
+	struct sockaddr_un sun;
+	memset(&sun, 0, sizeof(sun));
+	sun.sun_family = AF_UNIX;
+	if (strlen(path) >= sizeof(sun.sun_path)) {
+		close(fd);
+		return -1;
+	}
+	safe_copy(sun.sun_path, sizeof(sun.sun_path), path);
+
+	if (bind(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
+		close(fd);
+		return -1;
+	}
+	chmod(path, 0600);
+	if (listen(fd, 8) < 0) {
+		close(fd);
+		unlink(path);
+		return -1;
+	}
+	return fd;
+}
+
+bool ipc_shell_send(const char *msg, char *reply, size_t reply_cap)
+{
+	char path[256];
+	ipc_shell_socket_path(path, sizeof(path));
+	if (!path_is_socket(path)) return false;
+	return unix_exchange(path, msg, reply, reply_cap, false);
+}
+
+/* Run short-lived command with timeout and capture stdout */
+static int run_capture(char *const argv[], char *out, size_t cap, int timeout_ms)
+{
+	if (out && cap > 0) out[0] = '\0';
+	int pfd[2];
+	if (pipe(pfd) < 0) return -1;
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		return -1;
+	}
+	if (pid == 0) {
+		close(pfd[0]);
+		dup2(pfd[1], STDOUT_FILENO);
+		int devnull = open("/dev/null", O_WRONLY);
+		if (devnull >= 0) {
+			dup2(devnull, STDERR_FILENO);
+			close(devnull);
+		}
+		close(pfd[1]);
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+
+	close(pfd[1]);
+	fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+
+	size_t total = 0;
+	int elapsed = 0;
+	while (elapsed < timeout_ms) {
+		struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
+		int r = poll(&pf, 1, 25);
+		elapsed += 25;
+		if (r > 0 && (pf.revents & (POLLIN | POLLHUP))) {
+			char tmp[256];
+			ssize_t n = read(pfd[0], tmp, sizeof(tmp));
+			if (n <= 0) break;
+			if (out && cap > 1 && total + 1 < cap) {
+				size_t copy = (size_t)n;
+				if (total + copy >= cap) copy = cap - 1 - total;
+				memcpy(out + total, tmp, copy);
+				total += copy;
+				out[total] = '\0';
+			}
+		} else if (r < 0 && errno != EINTR) {
+			break;
+		}
+	}
+	close(pfd[0]);
+
+	int status = 0;
+	pid_t w = waitpid(pid, &status, WNOHANG);
+	if (w == 0) {
+		/* Give it a tiny grace window, then reap cleanly */
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000 };
+		nanosleep(&ts, NULL);
+		w = waitpid(pid, &status, WNOHANG);
+		if (w == 0) {
+			kill(pid, SIGTERM);
+			waitpid(pid, &status, 0);
+			return -1;
+		}
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static const char *find_hotkey_bin(void)
+{
+	if (access("/usr/bin/curve-hotkey", X_OK) == 0)
+		return "/usr/bin/curve-hotkey";
+	if (access("/usr/lib/curvewm/curve-hotkey", X_OK) == 0)
+		return "/usr/lib/curvewm/curve-hotkey";
+	return "curve-hotkey";
+}
+
+static const char *find_logout_bin(void)
+{
+	if (access("/usr/bin/curve-logout", X_OK) == 0)
+		return "/usr/bin/curve-logout";
+	return "curve-logout";
+}
+
+void ipc_spawn_cmd(const char *shell_cmd)
+{
+	if (!shell_cmd || !*shell_cmd) return;
+	pid_t pid = fork();
+	if (pid < 0) return;
+	if (pid == 0) {
+		setsid();
+		pid_t pid2 = fork();
+		if (pid2 == 0) {
+			int devnull = open("/dev/null", O_RDWR);
+			if (devnull >= 0) {
+				dup2(devnull, STDIN_FILENO);
+				dup2(devnull, STDOUT_FILENO);
+				dup2(devnull, STDERR_FILENO);
+				if (devnull > 2) close(devnull);
+			}
+			execl("/bin/sh", "sh", "-c", shell_cmd, (char *)NULL);
+			_exit(127);
+		}
+		_exit(0);
+	}
+	waitpid(pid, NULL, 0);
+}
+
+void ipc_spawn_terminal_tool(const char *tool_cmd)
+{
+	char cmd[256];
+	if (getenv("WAYLAND_DISPLAY") != NULL && access("/usr/bin/foot", X_OK) == 0) {
+		snprintf(cmd, sizeof(cmd), "foot -e %s", tool_cmd);
+	} else if (access("/usr/bin/st", X_OK) == 0) {
+		snprintf(cmd, sizeof(cmd), "st -e %s", tool_cmd);
+	} else {
+		snprintf(cmd, sizeof(cmd), "foot -e %s", tool_cmd);
+	}
+	ipc_spawn_cmd(cmd);
+}
+
+void ipc_run_hotkey(const char *arg1, const char *arg2)
+{
+	const char *bin = find_hotkey_bin();
+	char cmd[256];
+	if (arg2 && *arg2)
+		snprintf(cmd, sizeof(cmd), "%s %s %s", bin, arg1, arg2);
+	else
+		snprintf(cmd, sizeof(cmd), "%s %s", bin, arg1);
+	ipc_spawn_cmd(cmd);
+}
+
+void ipc_run_logout(const char *action)
+{
+	const char *bin = find_logout_bin();
+	char cmd[192];
+	snprintf(cmd, sizeof(cmd), "%s %s", bin, action ? action : "logout");
+	ipc_spawn_cmd(cmd);
+}
+
+static void trim_right(char *s)
+{
+	size_t n = strlen(s);
+	while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' '))
+		s[--n] = '\0';
+}
+
+void ipc_quick_state_refresh(quick_state_t *qs, const wm_status_t *wm)
+{
+	memset(qs, 0, sizeof(*qs));
+
+	/* User & kernel info */
+	const char *user = getenv("USER");
+	if (!user || !*user) {
+		struct passwd *pw = getpwuid(getuid());
+		user = pw ? pw->pw_name : "curve";
+	}
+	safe_copy(qs->username, sizeof(qs->username), user);
+
+	struct utsname uts;
+	if (uname(&uts) == 0) {
+		snprintf(qs->kernel_rel, sizeof(qs->kernel_rel), "%s %s", uts.sysname, uts.release);
+	} else {
+		safe_copy(qs->kernel_rel, sizeof(qs->kernel_rel), "Linux curve");
+	}
+
+	/* Wi-Fi radio via curvenet */
+	char buf[512];
+	char *wifi_argv[] = { "curvenet", "radio", "wifi", NULL };
+	if (run_capture(wifi_argv, buf, sizeof(buf), 250) == 0) {
+		trim_right(buf);
+		if (strcmp(buf, "on") == 0) {
+			qs->wifi_on = true;
+			qs->wifi_avail = true;
+			safe_copy(qs->wifi_sub, sizeof(qs->wifi_sub), "Enabled");
+		} else if (strcmp(buf, "off") == 0) {
+			qs->wifi_on = false;
+			qs->wifi_avail = true;
+			safe_copy(qs->wifi_sub, sizeof(qs->wifi_sub), "Off");
+		} else {
+			qs->wifi_on = false;
+			qs->wifi_avail = false;
+			safe_copy(qs->wifi_sub, sizeof(qs->wifi_sub), buf[0] ? buf : "Unavailable");
+		}
+	} else {
+		safe_copy(qs->wifi_sub, sizeof(qs->wifi_sub), "NetUI");
+	}
+
+	/* Bluetooth radio via curvenet */
+	char *bt_argv[] = { "curvenet", "radio", "bt", NULL };
+	if (run_capture(bt_argv, buf, sizeof(buf), 250) == 0) {
+		trim_right(buf);
+		if (strcmp(buf, "on") == 0) {
+			qs->bt_on = true;
+			qs->bt_avail = true;
+			safe_copy(qs->bt_sub, sizeof(qs->bt_sub), "Enabled");
+		} else if (strcmp(buf, "off") == 0) {
+			qs->bt_on = false;
+			qs->bt_avail = true;
+			safe_copy(qs->bt_sub, sizeof(qs->bt_sub), "Off");
+		} else {
+			qs->bt_on = false;
+			qs->bt_avail = false;
+			safe_copy(qs->bt_sub, sizeof(qs->bt_sub), buf[0] ? buf : "Off");
+		}
+	} else {
+		safe_copy(qs->bt_sub, sizeof(qs->bt_sub), "BTTUI");
+	}
+
+	/* Firewall via curvenet firewall status */
+	char *fw_argv[] = { "curvenet", "firewall", "status", NULL };
+	if (run_capture(fw_argv, buf, sizeof(buf), 250) == 0) {
+		if (strstr(buf, "Firewall : ON") != NULL) {
+			qs->fw_on = true;
+			qs->fw_avail = true;
+			safe_copy(qs->fw_sub, sizeof(qs->fw_sub), "Active");
+		} else if (strstr(buf, "Firewall : OFF") != NULL) {
+			qs->fw_on = false;
+			qs->fw_avail = true;
+			safe_copy(qs->fw_sub, sizeof(qs->fw_sub), "Off");
+		} else {
+			qs->fw_on = false;
+			qs->fw_avail = false;
+			safe_copy(qs->fw_sub, sizeof(qs->fw_sub), "N/A");
+		}
+	} else {
+		safe_copy(qs->fw_sub, sizeof(qs->fw_sub), "Off");
+	}
+
+	/* Quiet / Do Not Disturb via makoctl mode */
+	char *mako_argv[] = { "makoctl", "mode", NULL };
+	if (run_capture(mako_argv, buf, sizeof(buf), 200) == 0 &&
+	    strstr(buf, "do-not-disturb") != NULL) {
+		qs->dnd_on = true;
+		safe_copy(qs->dnd_sub, sizeof(qs->dnd_sub), "Silenced");
+	} else {
+		qs->dnd_on = false;
+		safe_copy(qs->dnd_sub, sizeof(qs->dnd_sub), "Alerts on");
+	}
+
+	/* Volume via curve-hotkey vol-get ("<0..100> <muted|unmuted>") */
+	qs->vol_pct = 65;
+	qs->vol_muted = false;
+	const char *hk = find_hotkey_bin();
+	char *vol_argv[] = { (char *)hk, "vol-get", NULL };
+	if (run_capture(vol_argv, buf, sizeof(buf), 250) == 0 && buf[0]) {
+		int v = 0;
+		char mstate[32] = "";
+		if (sscanf(buf, "%d %31s", &v, mstate) >= 1) {
+			if (v < 0) v = 0;
+			if (v > 100) v = 100;
+			qs->vol_pct = v;
+			qs->vol_muted = (strcmp(mstate, "muted") == 0);
+		}
+	}
+
+	/* Brightness via curve-hotkey bright-get ("<0..100> hw"), fallback to scrim */
+	char *br_argv[] = { (char *)hk, "bright-get", NULL };
+	if (run_capture(br_argv, buf, sizeof(buf), 250) == 0 &&
+	    strstr(buf, "hw") != NULL) {
+		int b = atoi(buf);
+		if (b < 5) b = 5;
+		if (b > 100) b = 100;
+		qs->bright_pct = b;
+		qs->bright_hw = true;
+	} else {
+		qs->bright_hw = false;
+		int scrim = wm ? wm->scrim : 28;
+		int b = 100 - scrim;
+		if (b < 5) b = 5;
+		if (b > 100) b = 100;
+		qs->bright_pct = b;
+	}
+}
+
+void ipc_toggle_wifi(quick_state_t *qs)
+{
+	const char *target = qs->wifi_on ? "off" : "on";
+	char *argv[] = { "curvenet", "radio", "wifi", (char *)target, NULL };
+	char out[128];
+	if (run_capture(argv, out, sizeof(out), 300) != 0) {
+		char *dargv[] = { "doas", "-n", "curvenet", "radio", "wifi", (char *)target, NULL };
+		run_capture(dargv, out, sizeof(out), 300);
+	}
+	qs->wifi_on = !qs->wifi_on;
+	safe_copy(qs->wifi_sub, sizeof(qs->wifi_sub), qs->wifi_on ? "Enabled" : "Off");
+}
+
+void ipc_toggle_bt(quick_state_t *qs)
+{
+	const char *target = qs->bt_on ? "off" : "on";
+	char *argv[] = { "curvenet", "radio", "bt", (char *)target, NULL };
+	char out[128];
+	if (run_capture(argv, out, sizeof(out), 300) != 0) {
+		char *dargv[] = { "doas", "-n", "curvenet", "radio", "bt", (char *)target, NULL };
+		run_capture(dargv, out, sizeof(out), 300);
+	}
+	qs->bt_on = !qs->bt_on;
+	safe_copy(qs->bt_sub, sizeof(qs->bt_sub), qs->bt_on ? "Enabled" : "Off");
+}
+
+void ipc_toggle_firewall(quick_state_t *qs)
+{
+	const char *target = qs->fw_on ? "disable" : "enable";
+	char *argv[] = { "curvenet", "firewall", (char *)target, NULL };
+	char out[128];
+	int rc = run_capture(argv, out, sizeof(out), 350);
+	if (rc != 0) {
+		char *dargv[] = { "doas", "-n", "curvenet", "firewall", (char *)target, NULL };
+		rc = run_capture(dargv, out, sizeof(out), 350);
+	}
+	if (rc == 0) {
+		qs->fw_on = !qs->fw_on;
+		safe_copy(qs->fw_sub, sizeof(qs->fw_sub), qs->fw_on ? "Active" : "Off");
+	} else {
+		/* Non-root without passwordless doas: open interactive netui firewall screen */
+		ipc_spawn_terminal_tool("netui firewall");
+	}
+}
+
+void ipc_toggle_dnd(quick_state_t *qs)
+{
+	char *argv[] = { "makoctl", "mode", "-t", "do-not-disturb", NULL };
+	char out[128];
+	run_capture(argv, out, sizeof(out), 250);
+	qs->dnd_on = !qs->dnd_on;
+	safe_copy(qs->dnd_sub, sizeof(qs->dnd_sub), qs->dnd_on ? "Silenced" : "Alerts on");
+}
+
+void ipc_set_volume(quick_state_t *qs, int pct)
+{
+	if (pct < 0) pct = 0;
+	if (pct > 100) pct = 100;
+	qs->vol_pct = pct;
+	if (pct > 0) qs->vol_muted = false;
+	char num[16];
+	snprintf(num, sizeof(num), "%d", pct);
+	ipc_run_hotkey("vol-set", num);
+}
+
+void ipc_toggle_mute(quick_state_t *qs)
+{
+	qs->vol_muted = !qs->vol_muted;
+	ipc_run_hotkey("vol-mute", NULL);
+}
+
+void ipc_set_brightness(quick_state_t *qs, wm_status_t *wm, int pct)
+{
+	if (pct < 5) pct = 5;
+	if (pct > 100) pct = 100;
+	qs->bright_pct = pct;
+	if (qs->bright_hw) {
+		char num[16];
+		snprintf(num, sizeof(num), "%d", pct);
+		ipc_run_hotkey("bright-set", num);
+	} else {
+		int scrim = 100 - pct;
+		if (scrim < 0) scrim = 0;
+		if (scrim > 95) scrim = 95;
+		if (wm) wm->scrim = scrim;
+		char cmd[48];
+		snprintf(cmd, sizeof(cmd), "scrim %d", scrim);
+		ipc_wm_send_cmd(cmd, NULL, 0);
+	}
+}
