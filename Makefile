@@ -7,18 +7,18 @@ PKG_CONFIG ?= pkg-config
 WAYLAND_SCANNER ?= wayland-scanner
 CC ?= cc
 
-PKGS = wayland-client xcb xcb-keysyms xkbcommon pixman-1 fcft libpng
+PKGS = wayland-client xcb xcb-shape xcb-randr xcb-keysyms xkbcommon pixman-1 fcft libpng
 LAYER_SHELL_XML = protocols/wlr-layer-shell-unstable-v1.xml
 
 CFLAGS ?= -O2
 WARNFLAGS = -Wall -Wextra -Wno-unused-parameter
-BASE_CFLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -I. -Isrc $(WARNFLAGS) $(CFLAGS)
+BASE_CFLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 -I. -Isrc $(WARNFLAGS) $(CFLAGS)
 
 GEN_FILES = xdg-shell-client-protocol.h xdg-shell-protocol.c \
 	wlr-layer-shell-unstable-v1-client-protocol.h \
 	wlr-layer-shell-unstable-v1-protocol.c
 
-CORE_SRCS = src/theme.c src/ui_draw.c src/ipc.c src/desktop_apps.c src/views.c
+CORE_SRCS = src/theme.c src/ui_draw.c src/ipc.c src/desktop_apps.c src/wallpapers.c src/views.c
 BACKEND_SRCS = src/backend_wayland.c src/backend_x11.c src/main.c
 PROTO_SRCS = xdg-shell-protocol.c wlr-layer-shell-unstable-v1-protocol.c
 
@@ -41,12 +41,12 @@ wlr-layer-shell-unstable-v1-protocol.c: $(LAYER_SHELL_XML)
 curve-shell: $(CORE_SRCS) $(BACKEND_SRCS) $(GEN_FILES)
 	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags $(PKGS)) \
 		-o $@ $(CORE_SRCS) $(BACKEND_SRCS) $(PROTO_SRCS) \
-		$(LDFLAGS) $$($(PKG_CONFIG) --libs $(PKGS)) -lm
+		$(LDFLAGS) $$($(PKG_CONFIG) --libs $(PKGS)) -lm -ldl
 
 test_curve_shell: tests/test_curve_shell.c $(CORE_SRCS)
 	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags $(PKGS)) \
 		-o $@ tests/test_curve_shell.c $(CORE_SRCS) \
-		$(LDFLAGS) $$($(PKG_CONFIG) --libs $(PKGS)) -lm
+		$(LDFLAGS) $$($(PKG_CONFIG) --libs $(PKGS)) -lm -ldl
 
 check: curve-shell test_curve_shell
 	./test_curve_shell
@@ -56,6 +56,7 @@ check: curve-shell test_curve_shell
 	./bin/curve-palette --version >/dev/null
 	./bin/curve-palette --list | grep -q '\[WORKSPACE\]'
 	./bin/curve-palette --list | grep -q '\[POWER\]'
+	./bin/curve-palette --list | grep -q 'Wallpaper Picker'
 	if command -v oksh >/dev/null 2>&1; then oksh -n bin/curve-palette; fi
 	if command -v mandoc >/dev/null 2>&1; then mandoc -Tlint -Wwarning man/curve-shell.1 && mandoc -Tlint -Wwarning man/curve-palette.1; fi
 

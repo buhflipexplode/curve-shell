@@ -32,9 +32,12 @@ void ui_fonts_fini(ui_fonts_t *f);
 bool ui_surface_init(ui_surface_t *s, uint32_t *pixels, int w, int h);
 void ui_surface_fini(ui_surface_t *s);
 void ui_clear(ui_surface_t *s, uint32_t argb);
+void ui_clear_rect(ui_surface_t *s, int x, int y, int w, int h);
 
 /* Anti-aliased pixel blending & vector primitives */
 void ui_fill_rect(ui_surface_t *s, int x, int y, int w, int h, uint32_t argb);
+void ui_blit_round_rgb(ui_surface_t *s, int x, int y, int w, int h, float r,
+                       const uint32_t *src_rgb, int src_w, int src_h);
 void ui_fill_round_rect(ui_surface_t *s, float x, float y, float w, float h,
                         float r, uint32_t argb);
 void ui_stroke_round_rect(ui_surface_t *s, float x, float y, float w, float h,

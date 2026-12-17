@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
@@ -22,6 +23,9 @@
 #define EV_BTN_LEFT   0x110u
 #define EV_BTN_RIGHT  0x111u
 #define EV_BTN_MIDDLE 0x112u
+
+#define WL_BUF_RING_SIZE 3
+#define MAX_WL_OUTPUTS  16
 
 static volatile sig_atomic_t g_wl_stop = 0;
 
@@ -37,7 +41,24 @@ typedef struct wl_shm_buf {
 	size_t size;
 	int width;
 	int height;
+	bool busy;
+	bool has_dirty_rect;
+	int dirty_x;
+	int dirty_y;
+	int dirty_w;
+	int dirty_h;
 } wl_shm_buf_t;
+
+typedef struct wl_out_info {
+	bool used;
+	uint32_t reg_name;
+	struct wl_output *wl_out;
+	char name[64];
+	int x;
+	int y;
+	int width;
+	int height;
+} wl_out_info_t;
 
 typedef struct wl_ctx {
 	struct wl_display *display;
@@ -49,38 +70,57 @@ typedef struct wl_ctx {
 	struct wl_pointer *pointer;
 	struct wl_keyboard *keyboard;
 
+	wl_out_info_t outputs[MAX_WL_OUTPUTS];
+
 	struct xkb_context *xkb_ctx;
 	struct xkb_keymap *xkb_keymap;
 	struct xkb_state *xkb_state;
 
-	/* Popover layer surface (full-screen transparent overlay when active) */
+	/* Popover layer surface (triple-buffered SHM ring, zero in-flight overwrite) */
 	struct wl_surface *pop_surface;
 	struct zwlr_layer_surface_v1 *pop_layer;
-	wl_shm_buf_t pop_buf;
+	struct wl_output *pop_bound_output;
+	wl_shm_buf_t pop_bufs[WL_BUF_RING_SIZE];
 	int pop_w;
 	int pop_h;
 	bool pop_configured;
 	int card_x, card_y, card_w, card_h;
 
-	/* Radial corner dock surface */
+	/* Radial corner dock surface (triple-buffered SHM ring) */
 	struct wl_surface *dock_surface;
 	struct zwlr_layer_surface_v1 *dock_layer;
-	wl_shm_buf_t dock_buf;
+	struct wl_output *dock_bound_output;
+	wl_shm_buf_t dock_bufs[WL_BUF_RING_SIZE];
 	int dock_w;
 	int dock_h;
 	bool dock_configured;
-	bool dock_was_expanded;
+	int dock_region_mode; /* 0=unset, 1=collapsed, 2=expanded */
 
 	/* Pointer focus tracking */
 	struct wl_surface *ptr_surface;
 	int ptr_x;
 	int ptr_y;
 
+	/* Background theme/output watcher */
+	uint64_t last_bg_poll_ms;
+	time_t last_theme_mtime;
+
 	shell_state_t *st;
 	const ui_fonts_t *fonts;
 	const backend_opts_t *opts;
 	bool quit;
 } wl_ctx_t;
+
+static void on_shm_buf_release(void *data, struct wl_buffer *wl_buf)
+{
+	(void)wl_buf;
+	wl_shm_buf_t *b = data;
+	b->busy = false;
+}
+
+static const struct wl_buffer_listener SHM_BUF_LISTENER = {
+	.release = on_shm_buf_release,
+};
 
 static void shm_buf_destroy(wl_shm_buf_t *b)
 {
@@ -95,12 +135,21 @@ static void shm_buf_destroy(wl_shm_buf_t *b)
 	b->size = 0;
 	b->width = 0;
 	b->height = 0;
+	b->busy = false;
+	b->has_dirty_rect = false;
 }
 
-static bool shm_buf_alloc(struct wl_shm *shm, wl_shm_buf_t *b, int w, int h)
+static void shm_ring_destroy(wl_shm_buf_t ring[WL_BUF_RING_SIZE])
+{
+	for (int i = 0; i < WL_BUF_RING_SIZE; i++)
+		shm_buf_destroy(&ring[i]);
+}
+
+static bool shm_buf_alloc_one(struct wl_shm *shm, wl_shm_buf_t *b, int w, int h)
 {
 	if (w <= 0 || h <= 0) return false;
-	if (b->buffer && b->width == w && b->height == h) return true;
+	if (b->buffer && b->width == w && b->height == h)
+		return true;
 	shm_buf_destroy(b);
 
 	int stride = w * 4;
@@ -138,16 +187,64 @@ static bool shm_buf_alloc(struct wl_shm *shm, wl_shm_buf_t *b, int w, int h)
 		munmap(mem, sz);
 		return false;
 	}
+	wl_buffer_add_listener(b->buffer, &SHM_BUF_LISTENER, b);
 	b->pixels = mem;
 	b->size = sz;
 	b->width = w;
 	b->height = h;
+	b->busy = false;
+	b->has_dirty_rect = false;
 	return true;
+}
+
+/* Acquire a non-busy SHM buffer from the 3-slot ring.
+ * NEVER returns an in-flight compositor buffer! */
+static wl_shm_buf_t *shm_ring_acquire(struct wl_shm *shm,
+                                      wl_shm_buf_t ring[WL_BUF_RING_SIZE],
+                                      int w, int h)
+{
+	for (int i = 0; i < WL_BUF_RING_SIZE; i++) {
+		if (!ring[i].busy) {
+			if (!shm_buf_alloc_one(shm, &ring[i], w, h))
+				return NULL;
+			return &ring[i];
+		}
+	}
+	return NULL;
+}
+
+/* ---------- Multi-Monitor Output Lookup ---------- */
+
+static struct wl_output *find_active_wl_output(wl_ctx_t *ctx)
+{
+	if (ctx->st->wm.active_output[0]) {
+		for (int i = 0; i < MAX_WL_OUTPUTS; i++) {
+			if (ctx->outputs[i].used && ctx->outputs[i].wl_out &&
+			    ctx->outputs[i].name[0] &&
+			    strcmp(ctx->outputs[i].name, ctx->st->wm.active_output) == 0) {
+				return ctx->outputs[i].wl_out;
+			}
+		}
+	}
+	if (ctx->st->wm.has_active_output_geom) {
+		for (int i = 0; i < MAX_WL_OUTPUTS; i++) {
+			if (ctx->outputs[i].used && ctx->outputs[i].wl_out &&
+			    ctx->outputs[i].x == ctx->st->wm.active_out_x &&
+			    ctx->outputs[i].y == ctx->st->wm.active_out_y) {
+				return ctx->outputs[i].wl_out;
+			}
+		}
+	}
+	for (int i = 0; i < MAX_WL_OUTPUTS; i++) {
+		if (ctx->outputs[i].used && ctx->outputs[i].wl_out)
+			return ctx->outputs[i].wl_out;
+	}
+	return NULL;
 }
 
 /* ---------- Popover Surface Lifecycle & Rendering ---------- */
 
-static void pop_destroy(wl_ctx_t *ctx)
+static void pop_destroy_surface_only(wl_ctx_t *ctx)
 {
 	if (ctx->ptr_surface == ctx->pop_surface)
 		ctx->ptr_surface = NULL;
@@ -159,9 +256,29 @@ static void pop_destroy(wl_ctx_t *ctx)
 		wl_surface_destroy(ctx->pop_surface);
 		ctx->pop_surface = NULL;
 	}
-	shm_buf_destroy(&ctx->pop_buf);
+	shm_ring_destroy(ctx->pop_bufs);
+	ctx->pop_bound_output = NULL;
 	ctx->pop_configured = false;
+}
+
+static void pop_destroy(wl_ctx_t *ctx)
+{
+	pop_destroy_surface_only(ctx);
 	ctx->st->active_view = VIEW_NONE;
+}
+
+static void clamp_rect(int *x, int *y, int *w, int *h, int max_w, int max_h)
+{
+	int x0 = *x < 0 ? 0 : *x;
+	int y0 = *y < 0 ? 0 : *y;
+	int x1 = (*x + *w) > max_w ? max_w : (*x + *w);
+	int y1 = (*y + *h) > max_h ? max_h : (*y + *h);
+	if (x1 < x0) x1 = x0;
+	if (y1 < y0) y1 = y0;
+	*x = x0;
+	*y = y0;
+	*w = x1 - x0;
+	*h = y1 - y0;
 }
 
 static void pop_render(wl_ctx_t *ctx)
@@ -169,21 +286,58 @@ static void pop_render(wl_ctx_t *ctx)
 	if (!ctx->pop_surface || !ctx->pop_configured || ctx->st->active_view == VIEW_NONE)
 		return;
 	if (ctx->pop_w <= 0 || ctx->pop_h <= 0) return;
-	if (!shm_buf_alloc(ctx->shm, &ctx->pop_buf, ctx->pop_w, ctx->pop_h))
+
+	wl_shm_buf_t *b = shm_ring_acquire(ctx->shm, ctx->pop_bufs, ctx->pop_w, ctx->pop_h);
+	if (!b) {
+		/* All 3 buffers are still held by compositor; keep want_redraw=true
+		 * so we render immediately when wl_buffer.release arrives! */
+		ctx->st->want_redraw = true;
 		return;
+	}
 
 	ui_surface_t surf;
-	if (!ui_surface_init(&surf, ctx->pop_buf.pixels, ctx->pop_w, ctx->pop_h))
+	if (!ui_surface_init(&surf, b->pixels, ctx->pop_w, ctx->pop_h))
 		return;
 
-	ui_clear(&surf, 0x00000000u);
+	if (b->has_dirty_rect) {
+		ui_clear_rect(&surf, b->dirty_x, b->dirty_y, b->dirty_w, b->dirty_h);
+	}
+
 	view_card_rect(ctx->st, ctx->pop_w, ctx->pop_h,
 	               &ctx->card_x, &ctx->card_y, &ctx->card_w, &ctx->card_h);
 	view_render_popover(ctx->st, &surf, ctx->fonts, ctx->card_x, ctx->card_y);
 	ui_surface_fini(&surf);
 
-	wl_surface_attach(ctx->pop_surface, ctx->pop_buf.buffer, 0, 0);
-	wl_surface_damage_buffer(ctx->pop_surface, 0, 0, ctx->pop_w, ctx->pop_h);
+	int nx = ctx->card_x - 2;
+	int ny = ctx->card_y - 2;
+	int nw = ctx->card_w + 4;
+	int nh = ctx->card_h + 4;
+	clamp_rect(&nx, &ny, &nw, &nh, ctx->pop_w, ctx->pop_h);
+
+	int dmg_x = nx, dmg_y = ny, dmg_w = nw, dmg_h = nh;
+	if (b->has_dirty_rect && b->dirty_w > 0 && b->dirty_h > 0) {
+		int ux0 = nx < b->dirty_x ? nx : b->dirty_x;
+		int uy0 = ny < b->dirty_y ? ny : b->dirty_y;
+		int ux1 = (nx + nw) > (b->dirty_x + b->dirty_w) ? (nx + nw) : (b->dirty_x + b->dirty_w);
+		int uy1 = (ny + nh) > (b->dirty_y + b->dirty_h) ? (ny + nh) : (b->dirty_y + b->dirty_h);
+		dmg_x = ux0;
+		dmg_y = uy0;
+		dmg_w = ux1 - ux0;
+		dmg_h = uy1 - uy0;
+		clamp_rect(&dmg_x, &dmg_y, &dmg_w, &dmg_h, ctx->pop_w, ctx->pop_h);
+	}
+
+	b->dirty_x = nx;
+	b->dirty_y = ny;
+	b->dirty_w = nw;
+	b->dirty_h = nh;
+	b->has_dirty_rect = true;
+	b->busy = true;
+
+	wl_surface_attach(ctx->pop_surface, b->buffer, 0, 0);
+	wl_surface_damage_buffer(ctx->pop_surface, dmg_x, dmg_y,
+	                         dmg_w > 0 ? dmg_w : ctx->pop_w,
+	                         dmg_h > 0 ? dmg_h : ctx->pop_h);
 	wl_surface_commit(ctx->pop_surface);
 	ctx->st->want_redraw = false;
 }
@@ -204,7 +358,7 @@ static void pop_layer_closed(void *data, struct zwlr_layer_surface_v1 *ls)
 	(void)ls;
 	wl_ctx_t *ctx = data;
 	pop_destroy(ctx);
-	if (!ctx->opts->daemon_mode)
+	if (!ctx->opts->daemon_mode && !ctx->opts->dock_only)
 		ctx->quit = true;
 }
 
@@ -219,15 +373,22 @@ static void pop_ensure_mapped(wl_ctx_t *ctx)
 		pop_destroy(ctx);
 		return;
 	}
+
+	struct wl_output *target_out = find_active_wl_output(ctx);
+	if (ctx->pop_surface && ctx->pop_bound_output != target_out) {
+		pop_destroy_surface_only(ctx);
+	}
+
 	if (ctx->pop_surface) {
 		if (ctx->pop_configured)
 			pop_render(ctx);
 		return;
 	}
 
+	ctx->pop_bound_output = target_out;
 	ctx->pop_surface = wl_compositor_create_surface(ctx->compositor);
 	ctx->pop_layer = zwlr_layer_shell_v1_get_layer_surface(
-		ctx->layer_shell, ctx->pop_surface, NULL,
+		ctx->layer_shell, ctx->pop_surface, target_out,
 		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "curve-shell-popover");
 	zwlr_layer_surface_v1_set_anchor(ctx->pop_layer,
 		ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
@@ -244,29 +405,89 @@ static void pop_ensure_mapped(wl_ctx_t *ctx)
 
 /* ---------- Dock Surface Lifecycle & Rendering ---------- */
 
+static void dock_destroy_wl(wl_ctx_t *ctx)
+{
+	if (ctx->ptr_surface == ctx->dock_surface)
+		ctx->ptr_surface = NULL;
+	if (ctx->dock_layer) {
+		zwlr_layer_surface_v1_destroy(ctx->dock_layer);
+		ctx->dock_layer = NULL;
+	}
+	if (ctx->dock_surface) {
+		wl_surface_destroy(ctx->dock_surface);
+		ctx->dock_surface = NULL;
+	}
+	shm_ring_destroy(ctx->dock_bufs);
+	ctx->dock_bound_output = NULL;
+	ctx->dock_configured = false;
+	ctx->dock_region_mode = 0;
+}
+
+static void dock_update_input_region(wl_ctx_t *ctx)
+{
+	int want_mode = ctx->st->dock_expanded ? 2 : 1;
+	if (ctx->dock_region_mode == want_mode)
+		return;
+	struct wl_region *reg = wl_compositor_create_region(ctx->compositor);
+	if (!reg) return;
+
+	if (!ctx->st->dock_expanded) {
+		/* Tight input region over the 20px mini-circle + bottom-right corner pixel */
+		int off = ctx->dock_w > 27 ? ctx->dock_w - 27 : 0;
+		wl_region_add(reg, off, off, ctx->dock_w - off, ctx->dock_h - off);
+	} else {
+		/* Banded Q2 quarter-circle fan approximation so upper-left corner passes clicks */
+		int r = 154;
+		for (int band = 0; band < ctx->dock_h; band += 8) {
+			int y_bot = band + 8;
+			if (y_bot > ctx->dock_h) y_bot = ctx->dock_h;
+			int dy = ctx->dock_h - y_bot;
+			if (dy < 0) dy = 0;
+			int span_x = 0;
+			if (dy < r) {
+				while ((span_x + 1) * (span_x + 1) + dy * dy <= r * r)
+					span_x++;
+			}
+			if (span_x > 0) {
+				int rx = ctx->dock_w - span_x;
+				if (rx < 0) rx = 0;
+				wl_region_add(reg, rx, band, ctx->dock_w - rx, y_bot - band);
+			}
+		}
+	}
+	wl_surface_set_input_region(ctx->dock_surface, reg);
+	wl_region_destroy(reg);
+	ctx->dock_region_mode = want_mode;
+}
+
 static void dock_render_wl(wl_ctx_t *ctx)
 {
 	if (!ctx->dock_surface || !ctx->dock_configured) return;
 
 	int target = ctx->st->dock_expanded ? DOCK_EXPANDED_SIZE : DOCK_COLLAPSED_SIZE;
 	if (ctx->dock_w != target || ctx->dock_h != target) {
+		ctx->dock_region_mode = 0;
 		zwlr_layer_surface_v1_set_size(ctx->dock_layer, (uint32_t)target, (uint32_t)target);
 		wl_surface_commit(ctx->dock_surface);
-		ctx->dock_was_expanded = ctx->st->dock_expanded;
 		return;
 	}
 
-	if (!shm_buf_alloc(ctx->shm, &ctx->dock_buf, ctx->dock_w, ctx->dock_h))
+	wl_shm_buf_t *b = shm_ring_acquire(ctx->shm, ctx->dock_bufs, ctx->dock_w, ctx->dock_h);
+	if (!b) {
+		ctx->st->want_dock_redraw = true;
 		return;
+	}
 
 	ui_surface_t surf;
-	if (!ui_surface_init(&surf, ctx->dock_buf.pixels, ctx->dock_w, ctx->dock_h))
+	if (!ui_surface_init(&surf, b->pixels, ctx->dock_w, ctx->dock_h))
 		return;
 
 	dock_render(ctx->st, &surf, ctx->fonts);
 	ui_surface_fini(&surf);
 
-	wl_surface_attach(ctx->dock_surface, ctx->dock_buf.buffer, 0, 0);
+	dock_update_input_region(ctx);
+	b->busy = true;
+	wl_surface_attach(ctx->dock_surface, b->buffer, 0, 0);
 	wl_surface_damage_buffer(ctx->dock_surface, 0, 0, ctx->dock_w, ctx->dock_h);
 	wl_surface_commit(ctx->dock_surface);
 	ctx->st->want_dock_redraw = false;
@@ -280,6 +501,7 @@ static void dock_layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
 	ctx->dock_w = (int)w;
 	ctx->dock_h = (int)h;
 	ctx->dock_configured = true;
+	ctx->dock_region_mode = 0;
 	dock_render_wl(ctx);
 }
 
@@ -287,7 +509,7 @@ static void dock_layer_closed(void *data, struct zwlr_layer_surface_v1 *ls)
 {
 	(void)ls;
 	wl_ctx_t *ctx = data;
-	ctx->quit = true;
+	dock_destroy_wl(ctx);
 }
 
 static const struct zwlr_layer_surface_v1_listener DOCK_LAYER_LISTENER = {
@@ -297,9 +519,12 @@ static const struct zwlr_layer_surface_v1_listener DOCK_LAYER_LISTENER = {
 
 static void dock_create_wl(wl_ctx_t *ctx)
 {
+	dock_destroy_wl(ctx);
+	struct wl_output *target_out = find_active_wl_output(ctx);
+	ctx->dock_bound_output = target_out;
 	ctx->dock_surface = wl_compositor_create_surface(ctx->compositor);
 	ctx->dock_layer = zwlr_layer_shell_v1_get_layer_surface(
-		ctx->layer_shell, ctx->dock_surface, NULL,
+		ctx->layer_shell, ctx->dock_surface, target_out,
 		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "curve-shell-dock");
 	zwlr_layer_surface_v1_set_anchor(ctx->dock_layer,
 		ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
@@ -310,6 +535,54 @@ static void dock_create_wl(wl_ctx_t *ctx)
 	zwlr_layer_surface_v1_add_listener(ctx->dock_layer, &DOCK_LAYER_LISTENER, ctx);
 	wl_surface_commit(ctx->dock_surface);
 }
+
+/* ---------- wl_output Listener ---------- */
+
+static void on_out_geom(void *data, struct wl_output *wl_out, int32_t x, int32_t y,
+                        int32_t pw, int32_t ph, int32_t sub, const char *make,
+                        const char *model, int32_t transform)
+{
+	(void)wl_out; (void)pw; (void)ph; (void)sub; (void)make; (void)model; (void)transform;
+	wl_out_info_t *oi = data;
+	oi->x = x;
+	oi->y = y;
+}
+
+static void on_out_mode(void *data, struct wl_output *wl_out, uint32_t flags,
+                        int32_t w, int32_t h, int32_t refresh)
+{
+	(void)wl_out; (void)refresh;
+	wl_out_info_t *oi = data;
+	if (flags & WL_OUTPUT_MODE_CURRENT) {
+		oi->width = w;
+		oi->height = h;
+	}
+}
+
+static void on_out_done(void *d, struct wl_output *o) { (void)d; (void)o; }
+static void on_out_scale(void *d, struct wl_output *o, int32_t s) { (void)d; (void)o; (void)s; }
+
+static void on_out_name(void *data, struct wl_output *wl_out, const char *name)
+{
+	(void)wl_out;
+	wl_out_info_t *oi = data;
+	if (name)
+		snprintf(oi->name, sizeof(oi->name), "%s", name);
+}
+
+static void on_out_desc(void *d, struct wl_output *o, const char *desc)
+{
+	(void)d; (void)o; (void)desc;
+}
+
+static const struct wl_output_listener OUT_LISTENER = {
+	.geometry = on_out_geom,
+	.mode = on_out_mode,
+	.done = on_out_done,
+	.scale = on_out_scale,
+	.name = on_out_name,
+	.description = on_out_desc,
+};
 
 /* ---------- Pointer & Keyboard Listeners ---------- */
 
@@ -334,8 +607,13 @@ static void on_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial,
 {
 	(void)ptr; (void)serial;
 	wl_ctx_t *ctx = data;
-	if (surface == ctx->dock_surface)
+	if (surface == ctx->dock_surface) {
 		dock_pointer_leave(ctx->st);
+	} else if (surface == ctx->pop_surface) {
+		/* NEVER dismiss a bar menu on pointer-leave; only clear hover highlight */
+		if (!ctx->st->dragging_vol && !ctx->st->dragging_bright)
+			view_pointer_move(ctx->st, -1, -1);
+	}
 	if (ctx->ptr_surface == surface)
 		ctx->ptr_surface = NULL;
 }
@@ -374,7 +652,7 @@ static void on_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
 		int ry = ctx->ptr_y - ctx->card_y;
 		bool inside = (rx >= 0 && rx < ctx->card_w && ry >= 0 && ry < ctx->card_h);
 		if (pressed && !inside && !ctx->st->dragging_vol && !ctx->st->dragging_bright) {
-			ctx->st->want_dismiss = true;
+			shell_notify_outside_dismiss(ctx->st);
 			return;
 		}
 		view_pointer_button(ctx->st, rx, ry, btn, pressed);
@@ -513,15 +791,89 @@ static void on_reg_global(void *data, struct wl_registry *reg, uint32_t name,
 		ctx->seat = wl_registry_bind(reg, name, &wl_seat_interface,
 		                             version < 5 ? version : 5);
 		wl_seat_add_listener(ctx->seat, &SEAT_LISTENER, ctx);
+	} else if (strcmp(iface, wl_output_interface.name) == 0) {
+		for (int i = 0; i < MAX_WL_OUTPUTS; i++) {
+			if (!ctx->outputs[i].used) {
+				uint32_t v = version < 4 ? version : 4;
+				memset(&ctx->outputs[i], 0, sizeof(ctx->outputs[i]));
+				ctx->outputs[i].used = true;
+				ctx->outputs[i].reg_name = name;
+				ctx->outputs[i].wl_out = wl_registry_bind(reg, name, &wl_output_interface, v);
+				wl_output_add_listener(ctx->outputs[i].wl_out, &OUT_LISTENER, &ctx->outputs[i]);
+				break;
+			}
+		}
 	}
 }
 
-static void on_reg_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
+static void on_reg_remove(void *data, struct wl_registry *reg, uint32_t name)
+{
+	(void)reg;
+	wl_ctx_t *ctx = data;
+	for (int i = 0; i < MAX_WL_OUTPUTS; i++) {
+		if (ctx->outputs[i].used && ctx->outputs[i].reg_name == name) {
+			struct wl_output *removed = ctx->outputs[i].wl_out;
+			ctx->outputs[i].used = false;
+			ctx->outputs[i].wl_out = NULL;
+			if (ctx->pop_bound_output == removed)
+				pop_destroy_surface_only(ctx);
+			if (ctx->dock_bound_output == removed)
+				dock_destroy_wl(ctx);
+			if (removed)
+				wl_output_destroy(removed);
+			if ((ctx->opts->daemon_mode || ctx->opts->dock_only) && !ctx->dock_surface)
+				dock_create_wl(ctx);
+			break;
+		}
+	}
+}
 
 static const struct wl_registry_listener REG_LISTENER = {
 	.global = on_reg_global,
 	.global_remove = on_reg_remove,
 };
+
+static void check_bg_updates_wl(wl_ctx_t *ctx)
+{
+	uint64_t now = shell_now_ms();
+	if (now - ctx->last_bg_poll_ms < 1000ULL)
+		return;
+	ctx->last_bg_poll_ms = now;
+
+	bool need_wm_poll = false;
+	int out_cnt = 0;
+	for (int i = 0; i < MAX_WL_OUTPUTS; i++)
+		if (ctx->outputs[i].used) out_cnt++;
+	if (out_cnt > 1)
+		need_wm_poll = true;
+
+	const char *home = getenv("HOME");
+	if (home && *home) {
+		char tpath[512];
+		snprintf(tpath, sizeof(tpath), "%s/.config/curve/theme", home);
+		struct stat st;
+		if (stat(tpath, &st) == 0 && st.st_mtime != ctx->last_theme_mtime) {
+			ctx->last_theme_mtime = st.st_mtime;
+			need_wm_poll = true;
+		}
+	}
+
+	if (need_wm_poll) {
+		bool old_light = ctx->st->wm.theme_light;
+		if (ipc_wm_get_status(&ctx->st->wm)) {
+			if (ctx->st->wm.theme_light != old_light) {
+				ctx->st->want_dock_redraw = true;
+				if (ctx->st->active_view != VIEW_NONE)
+					ctx->st->want_redraw = true;
+			}
+			if (ctx->dock_surface && !ctx->st->dock_expanded) {
+				struct wl_output *target = find_active_wl_output(ctx);
+				if (target && target != ctx->dock_bound_output)
+					dock_create_wl(ctx);
+			}
+		}
+	}
+}
 
 static void accept_ipc_client(wl_ctx_t *ctx)
 {
@@ -600,12 +952,17 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 				ctx.quit = true;
 				break;
 			}
-		} else if (st->active_view != VIEW_NONE && !ctx.pop_surface) {
-			pop_ensure_mapped(&ctx);
-		} else if (st->want_redraw && ctx.pop_surface && ctx.pop_configured) {
-			pop_render(&ctx);
+		} else if (st->active_view != VIEW_NONE) {
+			struct wl_output *target = find_active_wl_output(&ctx);
+			if (!ctx.pop_surface || ctx.pop_bound_output != target) {
+				pop_ensure_mapped(&ctx);
+			} else if (st->want_redraw && ctx.pop_configured) {
+				pop_render(&ctx);
+			}
 		}
 
+		if ((opts->daemon_mode || opts->dock_only) && !ctx.dock_surface)
+			dock_create_wl(&ctx);
 		if (st->want_dock_redraw && ctx.dock_surface && ctx.dock_configured)
 			dock_render_wl(&ctx);
 
@@ -652,12 +1009,15 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 		if (nfds == 2 && (fds[1].revents & POLLIN)) {
 			accept_ipc_client(&ctx);
 		}
+		check_bg_updates_wl(&ctx);
 	}
 
 	pop_destroy(&ctx);
-	if (ctx.dock_layer) zwlr_layer_surface_v1_destroy(ctx.dock_layer);
-	if (ctx.dock_surface) wl_surface_destroy(ctx.dock_surface);
-	shm_buf_destroy(&ctx.dock_buf);
+	dock_destroy_wl(&ctx);
+	for (int i = 0; i < MAX_WL_OUTPUTS; i++) {
+		if (ctx.outputs[i].used && ctx.outputs[i].wl_out)
+			wl_output_destroy(ctx.outputs[i].wl_out);
+	}
 	if (ctx.pointer) wl_pointer_destroy(ctx.pointer);
 	if (ctx.keyboard) wl_keyboard_destroy(ctx.keyboard);
 	if (ctx.seat) wl_seat_destroy(ctx.seat);

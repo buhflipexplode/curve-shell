@@ -6,6 +6,7 @@
 #include "../src/theme.h"
 #include "../src/ui_draw.h"
 #include "../src/views.h"
+#include "../src/wallpapers.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -16,7 +17,6 @@
 
 static void test_calendar_math(void)
 {
-	/* Leap year checks */
 	assert(cal_days_in_month(2024, 2) == 29);
 	assert(cal_days_in_month(2026, 2) == 28);
 	assert(cal_days_in_month(2000, 2) == 29);
@@ -24,15 +24,12 @@ static void test_calendar_math(void)
 	assert(cal_days_in_month(2026, 12) == 31);
 	assert(cal_days_in_month(2026, 4) == 30);
 
-	/* Known weekdays (0=Mon .. 6=Sun):
-	 * 2026-12-01 is Tuesday (1); 2026-12-17 is Thursday (3)
-	 * 2025-01-01 is Wednesday (2) */
 	assert(cal_first_weekday_mon(2026, 12) == 1);
 	assert(cal_first_weekday_mon(2025, 1) == 2);
 	printf("PASS: test_calendar_math\n");
 }
 
-static void test_wm_status_parse(void)
+static void test_wm_status_parse_and_multimonitor(void)
 {
 	const char *sample =
 		"backend=wayland\n"
@@ -40,7 +37,9 @@ static void test_wm_status_parse(void)
 		"ws_occupied=13\n"
 		"layout=gapless\n"
 		"theme=light\n"
-		"scrim=42\n"
+		"brightness=74\n"
+		"scrim=0\n"
+		"wallpaper=/usr/share/backgrounds/curve/twilight-ridge.jpg\n"
 		"bar_height=38\n"
 		"bar_visible=1\n"
 		"focused_id=99\n"
@@ -52,6 +51,10 @@ static void test_wm_status_parse(void)
 		"focused_minimized=0\n"
 		"window_count=4\n"
 		"apps_running=foot,firefox,thunar\n"
+		"output_count=2\n"
+		"active_output=Virtual-2\n"
+		"active_output_geom=1280,0,1280,800\n"
+		"outputs=Virtual-1:0,0,1280,800:0;Virtual-2:1280,0,1280,800:1\n"
 		"END\n";
 
 	wm_status_t st;
@@ -61,17 +64,38 @@ static void test_wm_status_parse(void)
 	assert(st.ws_occupied == 13u);
 	assert(strcmp(st.layout, "gapless") == 0);
 	assert(st.theme_light == true);
-	assert(st.scrim == 42);
+	assert(st.brightness == 74);
+	assert(st.scrim == 0);
+	assert(strcmp(st.wallpaper, "/usr/share/backgrounds/curve/twilight-ridge.jpg") == 0);
 	assert(st.bar_height == 38);
 	assert(st.focused_id == 99u);
 	assert(strcmp(st.focused_app, "foot") == 0);
 	assert(st.focused_maximized == true);
 	assert(st.window_count == 4);
+	assert(st.output_count == 2);
+	assert(strcmp(st.active_output, "Virtual-2") == 0);
+	assert(st.has_active_output_geom == true);
+	assert(st.active_out_x == 1280);
+	assert(st.active_out_y == 0);
+	assert(st.active_out_w == 1280);
+	assert(st.active_out_h == 800);
 	assert(ipc_wm_app_is_running(&st, "foot") == true);
 	assert(ipc_wm_app_is_running(&st, "Firefox") == true);
 	assert(ipc_wm_app_is_running(&st, "thunar") == true);
 	assert(ipc_wm_app_is_running(&st, "gimp") == false);
-	printf("PASS: test_wm_status_parse\n");
+
+	/* Also verify outputs=... fallback parsing when active_output_geom line is omitted */
+	const char *sample2 =
+		"output_count=2\n"
+		"outputs=HDMI-A-1:0,0,1920,1080:0;DP-1:1920,0,2560,1440:1\n"
+		"END\n";
+	ipc_wm_status_parse(sample2, &st);
+	assert(strcmp(st.active_output, "DP-1") == 0);
+	assert(st.has_active_output_geom == true);
+	assert(st.active_out_x == 1920);
+	assert(st.active_out_w == 2560);
+	assert(st.active_out_h == 1440);
+	printf("PASS: test_wm_status_parse_and_multimonitor\n");
 }
 
 static void test_desktop_parser_and_filter(void)
@@ -119,14 +143,14 @@ static void test_desktop_parser_and_filter(void)
 	assert(list.items[0].glyph == PB_APP_TEXT);
 
 	desktop_apps_add_fallbacks(&list);
-	assert(list.count >= 7);
+	assert(list.count >= 8);
 
 	int idx[32];
 	int n = desktop_apps_filter(&list, "notes", idx, 32);
 	assert(n == 1);
 	assert(strcmp(list.items[idx[0]].name, "Curve Notes") == 0);
 
-	n = desktop_apps_filter(&list, "netui", idx, 32);
+	n = desktop_apps_filter(&list, "wallpaper", idx, 32);
 	assert(n >= 1);
 
 	unlink(p1);
@@ -135,7 +159,7 @@ static void test_desktop_parser_and_filter(void)
 	printf("PASS: test_desktop_parser_and_filter\n");
 }
 
-static void test_ipc_commands_and_theme(void)
+static void test_ipc_commands_debounce_and_theme(void)
 {
 	shell_state_t st;
 	shell_state_init(&st);
@@ -151,44 +175,208 @@ static void test_ipc_commands_and_theme(void)
 	shell_handle_ipc_command(&st, "toggle calendar\n", reply, sizeof(reply), &quit);
 	assert(st.want_dismiss == true);
 
+	/* Test Wallpaper view IPC command */
 	st.want_dismiss = false;
-	shell_handle_ipc_command(&st, "quick-settings\n", reply, sizeof(reply), &quit);
+	shell_handle_ipc_command(&st, "toggle wallpaper\n", reply, sizeof(reply), &quit);
+	assert(st.active_view == VIEW_WALLPAPER);
+	assert(strncmp(reply, "OK wallpaper", 12) == 0);
+
+	/* Simulate top-bar pill click race: outside-click dismisses active view,
+	 * followed <140ms later by racing IPC toggle for the SAME view -> must stay closed! */
+	st.view_opened_ms = 0; /* simulate view opened >120ms ago */
+	assert(shell_notify_outside_dismiss(&st) == true);
+	assert(st.want_dismiss == true);
+	st.want_dismiss = false;
+	st.active_view = VIEW_NONE;
+
+	shell_handle_ipc_command(&st, "toggle wallpaper\n", reply, sizeof(reply), &quit);
+	assert(st.active_view == VIEW_NONE);
+	assert(strncmp(reply, "OK none", 7) == 0);
+
+	/* Clicking a DIFFERENT top-bar pill immediately after outside-dismiss MUST open it */
+	shell_handle_ipc_command(&st, "toggle quick-settings\n", reply, sizeof(reply), &quit);
 	assert(st.active_view == VIEW_QUICK_SETTINGS);
 
 	shell_handle_ipc_command(&st, "quit\n", reply, sizeof(reply), &quit);
 	assert(quit == true);
 
-	/* Contrast check: Matte Dark solid coral uses dark charcoal text (#181416) */
 	const curve_theme_t *dark = curve_theme_get(false);
 	assert(dark->accent == 0xFFEA8383u);
 	assert(dark->on_accent == 0xFF181416u);
 	assert(dark->bg_surface == 0xFF211B1Eu);
 	assert(dark->border == 0xFF32282Bu);
-	printf("PASS: test_ipc_commands_and_theme\n");
+	assert(dark->shadow == 0x00000000u);
+
+	const curve_theme_t *light = curve_theme_get(true);
+	assert(light->border == 0xFFD9CDD1u);
+	assert(light->shadow == 0x00000000u);
+
+	shell_state_fini(&st);
+	printf("PASS: test_ipc_commands_debounce_and_theme\n");
 }
 
-static void test_ui_draw_primitives(void)
+static void test_hover_motion_dirty_tracking(void)
 {
-	uint32_t pix[64 * 64];
+	/* Item 14 regression guard: continuous cursor motion within a widget or inert background
+	 * MUST NOT trigger redundant full-surface redraws! */
+	shell_state_t st;
+	shell_state_init(&st);
+	shell_state_open_view(&st, VIEW_APP_MENU);
+	st.want_redraw = false;
+
+	/* Move 25 pixels across search box (inert hover_id == -1): 0 redraws */
+	for (int x = 20; x < 120; x += 4) {
+		view_pointer_move(&st, x, 24);
+		assert(st.want_redraw == false);
+	}
+
+	/* Enter first app card (slot 0 at 12..166, 56..108): exactly 1 redraw */
+	view_pointer_move(&st, 30, 70);
+	assert(st.hover_id == 100);
+	assert(st.want_redraw == true);
+	st.want_redraw = false;
+
+	/* Move 30+ continuous steps inside that SAME app card: 0 redraws! */
+	for (int x = 31; x < 150; x += 3) {
+		view_pointer_move(&st, x, 75);
+		assert(st.hover_id == 100);
+		assert(st.want_redraw == false);
+	}
+
+	/* Cross into second app card (slot 1 at 174..328, 56..108): 1 redraw */
+	view_pointer_move(&st, 200, 75);
+	assert(st.hover_id == 101);
+	assert(st.want_redraw == true);
+
+	shell_state_fini(&st);
+	printf("PASS: test_hover_motion_dirty_tracking\n");
+}
+
+static void test_zero_shadow_and_collapsed_minihub_dock(void)
+{
+	uint32_t pix[128 * 128];
 	memset(pix, 0, sizeof(pix));
 	ui_surface_t s;
-	assert(ui_surface_init(&s, pix, 64, 64));
+	assert(ui_surface_init(&s, pix, 128, 128));
+
+	/* Verify ui_draw_shadow_round_rect draws strictly zero shadow pixels (Item 4) */
+	ui_draw_shadow_round_rect(&s, 20.0f, 20.0f, 80.0f, 80.0f, 12.0f, 12, 0x88000000u);
+	for (size_t i = 0; i < 128 * 128; i++)
+		assert(pix[i] == 0x00000000u);
+
 	ui_fill_round_rect(&s, 8.0f, 8.0f, 48.0f, 48.0f, 12.0f, 0xFFEA8383u);
-	/* Center pixel must be solid coral */
-	assert(pix[32 * 64 + 32] == 0xFFEA8383u);
-	/* Outer corner pixel must remain transparent */
+	assert(pix[32 * 128 + 32] == 0xFFEA8383u);
 	assert(pix[0] == 0x00000000u);
 	ui_surface_fini(&s);
-	printf("PASS: test_ui_draw_primitives\n");
+
+	/* Verify Item 10: collapsed dock renders complete mini-hub circle with #EA8383 center dot
+	 * and transparent 5px margin around all 4 edges! */
+	shell_state_t st;
+	shell_state_init(&st);
+	st.theme_override = true;
+	st.theme_override_light = false;
+	st.dock_expanded = false;
+
+	uint32_t dpix[DOCK_COLLAPSED_SIZE * DOCK_COLLAPSED_SIZE];
+	memset(dpix, 0, sizeof(dpix));
+	ui_surface_t ds;
+	assert(ui_surface_init(&ds, dpix, DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE));
+	dock_render(&st, &ds, NULL);
+
+	/* Center of mini-hub circle (sz - 15, sz - 15) must be solid #EA8383 coral dot */
+	int cx = DOCK_COLLAPSED_SIZE - 15;
+	int cy = DOCK_COLLAPSED_SIZE - 15;
+	assert(dpix[cy * DOCK_COLLAPSED_SIZE + cx] == 0xFFEA8383u);
+
+	/* Ring between coral dot and outer border (cx - 6, cy) must be Matte Dark bg_surface #211B1E */
+	assert(dpix[cy * DOCK_COLLAPSED_SIZE + (cx - 6)] == 0xFF211B1Eu);
+
+	/* All 4 outer corners of the 30x30 box must be 100% transparent (circle is uncropped!) */
+	assert(dpix[0] == 0x00000000u);
+	assert(dpix[DOCK_COLLAPSED_SIZE - 1] == 0x00000000u);
+	assert(dpix[(DOCK_COLLAPSED_SIZE - 1) * DOCK_COLLAPSED_SIZE] == 0x00000000u);
+	assert(dpix[DOCK_COLLAPSED_SIZE * DOCK_COLLAPSED_SIZE - 1] == 0x00000000u);
+
+	ui_surface_fini(&ds);
+	shell_state_fini(&st);
+	printf("PASS: test_zero_shadow_and_collapsed_minihub_dock\n");
+}
+
+static void test_recursive_wallpaper_scanner_and_thumbs(void)
+{
+	assert(wallpaper_has_supported_ext("forest.jpg") == true);
+	assert(wallpaper_has_supported_ext("RIDGE.JPEG") == true);
+	assert(wallpaper_has_supported_ext("ocean.PNG") == true);
+	assert(wallpaper_has_supported_ext("sunset.webp") == true);
+	assert(wallpaper_has_supported_ext("retro.bmp") == true);
+	assert(wallpaper_has_supported_ext("sky.TGA") == true);
+	assert(wallpaper_has_supported_ext("notes.txt") == false);
+
+	char tmpdir[] = "/tmp/curve-wall-test-XXXXXX";
+	assert(mkdtemp(tmpdir) != NULL);
+
+	char subdir[300], nested[340], img1[384], img2[384], txt[384];
+	snprintf(subdir, sizeof(subdir), "%s/Nature", tmpdir);
+	snprintf(nested, sizeof(nested), "%s/Nature/Alpine", tmpdir);
+	assert(mkdir(subdir, 0755) == 0);
+	assert(mkdir(nested, 0755) == 0);
+
+	snprintf(img1, sizeof(img1), "%s/twilight.png", subdir);
+	snprintf(img2, sizeof(img2), "%s/peaks.PNG", nested);
+	snprintf(txt, sizeof(txt), "%s/readme.txt", subdir);
+
+	/* Write two real valid 16x16 PNG images via ui_surface_write_png */
+	uint32_t raw[16 * 16];
+	for (int i = 0; i < 16 * 16; i++) raw[i] = 0xFF3A5F7Du;
+	ui_surface_t ps;
+	assert(ui_surface_init(&ps, raw, 16, 16));
+	assert(ui_surface_write_png(&ps, img1) == true);
+	for (int i = 0; i < 16 * 16; i++) raw[i] = 0xFFEA8383u;
+	assert(ui_surface_write_png(&ps, img2) == true);
+	ui_surface_fini(&ps);
+
+	FILE *ft = fopen(txt, "w");
+	assert(ft != NULL);
+	fprintf(ft, "ignore non-images\n");
+	fclose(ft);
+
+	wallpaper_list_t wlist;
+	memset(&wlist, 0, sizeof(wlist));
+	wallpaper_scan_dir(&wlist, tmpdir, "", false);
+	assert(wlist.count == 2);
+	assert(wlist.user_count == 2);
+
+	/* Verify recursive subdirectory filter & stb_image thumbnail decoding */
+	int fidx[16];
+	int fn = wallpaper_list_filter(&wlist, "Alpine", fidx, 16);
+	assert(fn == 1);
+	wallpaper_item_t *alpine_it = &wlist.items[fidx[0]];
+	assert(strcmp(alpine_it->title, "peaks") == 0);
+	assert(strcmp(alpine_it->folder, "Nature/Alpine") == 0);
+	assert(wallpaper_item_is_active(alpine_it, img2) == true);
+	assert(wallpaper_ensure_thumb(alpine_it) == true);
+	assert(alpine_it->thumb_rgb != NULL);
+	assert((alpine_it->thumb_rgb[0] & 0x00FFFFFFu) == 0x00EA8383u);
+
+	wallpaper_list_free(&wlist);
+	unlink(img1);
+	unlink(img2);
+	unlink(txt);
+	rmdir(nested);
+	rmdir(subdir);
+	rmdir(tmpdir);
+	printf("PASS: test_recursive_wallpaper_scanner_and_thumbs\n");
 }
 
 int main(void)
 {
 	test_calendar_math();
-	test_wm_status_parse();
+	test_wm_status_parse_and_multimonitor();
 	test_desktop_parser_and_filter();
-	test_ipc_commands_and_theme();
-	test_ui_draw_primitives();
-	printf("ALL CURVE-SHELL UNIT TESTS PASSED\n");
+	test_ipc_commands_debounce_and_theme();
+	test_hover_motion_dirty_tracking();
+	test_zero_shadow_and_collapsed_minihub_dock();
+	test_recursive_wallpaper_scanner_and_thumbs();
+	printf("ALL CURVE-SHELL 0.2.0 UNIT TESTS PASSED\n");
 	return 0;
 }

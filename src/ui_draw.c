@@ -183,6 +183,20 @@ void ui_clear(ui_surface_t *s, uint32_t argb)
 		s->pixels[i] = premul;
 }
 
+void ui_clear_rect(ui_surface_t *s, int x, int y, int w, int h)
+{
+	if (!s || !s->pixels || w <= 0 || h <= 0) return;
+	int x0 = x < 0 ? 0 : x;
+	int y0 = y < 0 ? 0 : y;
+	int x1 = (x + w) > s->width ? s->width : (x + w);
+	int y1 = (y + h) > s->height ? s->height : (y + h);
+	if (x0 >= x1 || y0 >= y1) return;
+	size_t row_bytes = (size_t)(x1 - x0) * sizeof(uint32_t);
+	for (int py = y0; py < y1; py++) {
+		memset(s->pixels + (size_t)py * (size_t)s->width + (size_t)x0, 0, row_bytes);
+	}
+}
+
 void ui_fill_rect(ui_surface_t *s, int x, int y, int w, int h, uint32_t argb)
 {
 	if (!s || !s->pixels || w <= 0 || h <= 0) return;
@@ -283,40 +297,52 @@ void ui_stroke_round_rect(ui_surface_t *s, float x, float y, float w, float h,
 	}
 }
 
-void ui_draw_shadow_round_rect(ui_surface_t *s, float x, float y, float w, float h,
-                               float r, int spread, uint32_t shadow_argb)
+void ui_blit_round_rgb(ui_surface_t *s, int x, int y, int w, int h, float r,
+                       const uint32_t *src_rgb, int src_w, int src_h)
 {
-	if (!s || !s->pixels || spread <= 0) return;
-	float cx = x + w * 0.5f;
-	float cy = y + h * 0.5f + 3.0f;
-	float hx = w * 0.5f;
-	float hy = h * 0.5f;
-	float fspread = (float)spread;
+	if (!s || !s->pixels || !src_rgb || w <= 0 || h <= 0 || src_w <= 0 || src_h <= 0)
+		return;
+	float max_r = (float)(w < h ? w : h) * 0.5f;
+	if (r > max_r) r = max_r;
+	if (r < 0.0f) r = 0.0f;
 
-	int x0 = (int)floorf(x - fspread - 2.0f);
-	int y0 = (int)floorf(y - fspread + 1.0f);
-	int x1 = (int)ceilf(x + w + fspread + 2.0f);
-	int y1 = (int)ceilf(y + h + fspread + 5.0f);
-	if (x0 < 0) x0 = 0;
-	if (y0 < 0) y0 = 0;
-	if (x1 > s->width) x1 = s->width;
-	if (y1 > s->height) y1 = s->height;
+	float cx = (float)x + (float)w * 0.5f;
+	float cy = (float)y + (float)h * 0.5f;
+	float hx = (float)w * 0.5f;
+	float hy = (float)h * 0.5f;
+
+	int x0 = x < 0 ? 0 : x;
+	int y0 = y < 0 ? 0 : y;
+	int x1 = (x + w) > s->width ? s->width : (x + w);
+	int y1 = (y + h) > s->height ? s->height : (y + h);
 
 	for (int py = y0; py < y1; py++) {
 		uint32_t *row = s->pixels + (size_t)py * (size_t)s->width;
+		int sy = ((py - y) * src_h) / h;
+		if (sy < 0) sy = 0;
+		if (sy >= src_h) sy = src_h - 1;
+		const uint32_t *srow = src_rgb + (size_t)sy * (size_t)src_w;
 		float fy = (float)py + 0.5f;
 		for (int px = x0; px < x1; px++) {
 			float fx = (float)px + 0.5f;
 			float d = sdf_round_box(fx, fy, cx, cy, hx, hy, r);
-			if (d >= fspread) continue;
-			if (d <= 0.0f) {
-				blend_pixel(&row[px], shadow_argb, 1.0f);
-			} else {
-				float t = 1.0f - (d / fspread);
-				blend_pixel(&row[px], shadow_argb, t * t);
-			}
+			if (d >= 0.5f) continue;
+			float cov = clampf(0.5f - d, 0.0f, 1.0f);
+			int sx = ((px - x) * src_w) / w;
+			if (sx < 0) sx = 0;
+			if (sx >= src_w) sx = src_w - 1;
+			uint32_t col = 0xFF000000u | (srow[sx] & 0x00FFFFFFu);
+			blend_pixel(&row[px], col, cov);
 		}
 	}
+}
+
+void ui_draw_shadow_round_rect(ui_surface_t *s, float x, float y, float w, float h,
+                               float r, int spread, uint32_t shadow_argb)
+{
+	/* Shell window shadows are intentionally disabled (zero shadow halo). */
+	(void)s; (void)x; (void)y; (void)w; (void)h;
+	(void)r; (void)spread; (void)shadow_argb;
 }
 
 void ui_fill_circle(ui_surface_t *s, float cx, float cy, float r, uint32_t argb)

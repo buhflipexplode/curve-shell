@@ -103,7 +103,7 @@ static bool unix_exchange(const char *sock_path, const char *req,
 	}
 
 	size_t rlen = strlen(req);
-	char sendbuf[512];
+	char sendbuf[1024];
 	if (rlen + 2 >= sizeof(sendbuf)) {
 		close(fd);
 		return false;
@@ -145,11 +145,15 @@ void ipc_wm_status_parse(const char *kv_text, wm_status_t *st)
 	st->ws = 1;
 	st->bar_height = 38;
 	st->bar_visible = true;
-	st->scrim = 28;
+	st->brightness = 100;
+	st->scrim = 0;
+	st->output_count = 1;
 	safe_copy(st->layout, sizeof(st->layout), "master-stack");
 	safe_copy(st->focused_app, sizeof(st->focused_app), "Desktop");
 	if (!kv_text || !*kv_text) return;
 
+	bool explicit_active_out = false;
+	bool explicit_active_geom = false;
 	const char *p = kv_text;
 	while (*p) {
 		const char *nl = strchr(p, '\n');
@@ -181,10 +185,16 @@ void ipc_wm_status_parse(const char *kv_text, wm_status_t *st)
 				safe_copy(st->layout, sizeof(st->layout), val);
 			} else if (strcmp(key, "theme") == 0) {
 				st->theme_light = (strcmp(val, "light") == 0);
+			} else if (strcmp(key, "brightness") == 0) {
+				st->brightness = atoi(val);
+				if (st->brightness < 5) st->brightness = 5;
+				if (st->brightness > 100) st->brightness = 100;
 			} else if (strcmp(key, "scrim") == 0) {
 				st->scrim = atoi(val);
 				if (st->scrim < 0) st->scrim = 0;
 				if (st->scrim > 100) st->scrim = 100;
+			} else if (strcmp(key, "wallpaper") == 0) {
+				safe_copy(st->wallpaper, sizeof(st->wallpaper), val);
 			} else if (strcmp(key, "bar_height") == 0) {
 				int bh = atoi(val);
 				if (bh > 0 && bh < 120) st->bar_height = bh;
@@ -209,6 +219,58 @@ void ipc_wm_status_parse(const char *kv_text, wm_status_t *st)
 				st->window_count = atoi(val);
 			} else if (strcmp(key, "apps_running") == 0) {
 				safe_copy(st->apps_running, sizeof(st->apps_running), val);
+			} else if (strcmp(key, "output_count") == 0) {
+				int oc = atoi(val);
+				if (oc >= 1) st->output_count = oc;
+			} else if (strcmp(key, "active_output") == 0) {
+				safe_copy(st->active_output, sizeof(st->active_output), val);
+				if (val[0]) explicit_active_out = true;
+			} else if (strcmp(key, "active_output_geom") == 0) {
+				int ax = 0, ay = 0, aw = 0, ah = 0;
+				if (sscanf(val, "%d,%d,%d,%d", &ax, &ay, &aw, &ah) == 4 &&
+				    aw > 0 && ah > 0) {
+					st->has_active_output_geom = true;
+					explicit_active_geom = true;
+					st->active_out_x = ax;
+					st->active_out_y = ay;
+					st->active_out_w = aw;
+					st->active_out_h = ah;
+				}
+			} else if (strcmp(key, "outputs") == 0) {
+				/* Format: NAME:X,Y,W,H:FOCUSED;NAME2:X2,Y2,W2,H2:FOCUSED */
+				const char *op = val;
+				while (*op) {
+					const char *semi = strchr(op, ';');
+					size_t elen = semi ? (size_t)(semi - op) : strlen(op);
+					char ent[160];
+					if (elen >= sizeof(ent)) elen = sizeof(ent) - 1;
+					memcpy(ent, op, elen);
+					ent[elen] = '\0';
+					char *c1 = strchr(ent, ':');
+					char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+					if (c1 && c2) {
+						*c1 = '\0';
+						*c2 = '\0';
+						int ox = 0, oy = 0, ow = 0, oh = 0;
+						int foc = atoi(c2 + 1);
+						if (sscanf(c1 + 1, "%d,%d,%d,%d", &ox, &oy, &ow, &oh) == 4 &&
+						    ow > 0 && oh > 0) {
+							if (foc != 0 || !st->has_active_output_geom) {
+								if (!explicit_active_out)
+									safe_copy(st->active_output, sizeof(st->active_output), ent);
+								if (!explicit_active_geom) {
+									st->has_active_output_geom = true;
+									st->active_out_x = ox;
+									st->active_out_y = oy;
+									st->active_out_w = ow;
+									st->active_out_h = oh;
+								}
+							}
+						}
+					}
+					if (!semi) break;
+					op = semi + 1;
+				}
 			}
 		}
 
@@ -574,22 +636,20 @@ void ipc_quick_state_refresh(quick_state_t *qs, const wm_status_t *wm)
 		}
 	}
 
-	/* Brightness via curve-hotkey bright-get ("<0..100> hw"), fallback to scrim */
+	/* Monitor Brightness via curve-hotkey bright-get ("<5..100> <sysfs|ddcci|gamma|hw>"),
+	 * falling back to compositor output brightness (NEVER wallpaper scrim!). */
 	char *br_argv[] = { (char *)hk, "bright-get", NULL };
+	int parsed_b = 0;
 	if (run_capture(br_argv, buf, sizeof(buf), 250) == 0 &&
-	    strstr(buf, "hw") != NULL) {
-		int b = atoi(buf);
-		if (b < 5) b = 5;
-		if (b > 100) b = 100;
-		qs->bright_pct = b;
+	    sscanf(buf, "%d", &parsed_b) == 1 && parsed_b > 0) {
+		if (parsed_b < 5) parsed_b = 5;
+		if (parsed_b > 100) parsed_b = 100;
+		qs->bright_pct = parsed_b;
 		qs->bright_hw = true;
 	} else {
-		qs->bright_hw = false;
-		int scrim = wm ? wm->scrim : 28;
-		int b = 100 - scrim;
-		if (b < 5) b = 5;
-		if (b > 100) b = 100;
+		int b = (wm && wm->brightness >= 5 && wm->brightness <= 100) ? wm->brightness : 100;
 		qs->bright_pct = b;
+		qs->bright_hw = true;
 	}
 }
 
@@ -669,17 +729,117 @@ void ipc_set_brightness(quick_state_t *qs, wm_status_t *wm, int pct)
 	if (pct < 5) pct = 5;
 	if (pct > 100) pct = 100;
 	qs->bright_pct = pct;
-	if (qs->bright_hw) {
+	qs->bright_hw = true;
+	if (wm) wm->brightness = pct;
+
+	if (access("/usr/bin/curve-hotkey", X_OK) == 0 ||
+	    access("/usr/lib/curvewm/curve-hotkey", X_OK) == 0) {
 		char num[16];
 		snprintf(num, sizeof(num), "%d", pct);
 		ipc_run_hotkey("bright-set", num);
 	} else {
-		int scrim = 100 - pct;
-		if (scrim < 0) scrim = 0;
-		if (scrim > 95) scrim = 95;
-		if (wm) wm->scrim = scrim;
 		char cmd[48];
-		snprintf(cmd, sizeof(cmd), "scrim %d", scrim);
-		ipc_wm_send_cmd(cmd, NULL, 0);
+		snprintf(cmd, sizeof(cmd), "brightness %d", pct);
+		if (!ipc_wm_send_cmd(cmd, NULL, 0)) {
+			char num[16];
+			snprintf(num, sizeof(num), "%d", pct);
+			ipc_run_hotkey("bright-set", num);
+		}
 	}
+}
+
+void ipc_toggle_theme(wm_status_t *wm)
+{
+	if (wm) wm->theme_light = !wm->theme_light;
+	if (access("/usr/bin/curve-theme", X_OK) == 0) {
+		ipc_spawn_cmd("/usr/bin/curve-theme toggle");
+	} else {
+		if (!ipc_wm_send_cmd("theme toggle", NULL, 0))
+			ipc_spawn_cmd("curvewm-ctl theme toggle");
+	}
+}
+
+bool ipc_get_current_wallpaper(const wm_status_t *wm, char *out, size_t cap)
+{
+	if (!out || cap == 0) return false;
+	out[0] = '\0';
+	if (wm && wm->wallpaper[0]) {
+		safe_copy(out, cap, wm->wallpaper);
+		return true;
+	}
+	const char *home = getenv("HOME");
+	if (home && *home) {
+		char cfg[512];
+		snprintf(cfg, sizeof(cfg), "%s/.config/curve/wallpaper", home);
+		FILE *fp = fopen(cfg, "r");
+		if (fp) {
+			char line[512];
+			if (fgets(line, sizeof(line), fp)) {
+				trim_right(line);
+				if (line[0]) {
+					safe_copy(out, cap, line);
+					fclose(fp);
+					return true;
+				}
+			}
+			fclose(fp);
+		}
+	}
+	if (access("/usr/share/backgrounds/curve/default.jpg", R_OK) == 0) {
+		safe_copy(out, cap, "/usr/share/backgrounds/curve/default.jpg");
+		return true;
+	}
+	return false;
+}
+
+static void spawn_argv_bg(char *const argv[])
+{
+	pid_t pid = fork();
+	if (pid < 0) return;
+	if (pid == 0) {
+		setsid();
+		pid_t pid2 = fork();
+		if (pid2 == 0) {
+			int devnull = open("/dev/null", O_RDWR);
+			if (devnull >= 0) {
+				dup2(devnull, STDIN_FILENO);
+				dup2(devnull, STDOUT_FILENO);
+				dup2(devnull, STDERR_FILENO);
+				if (devnull > 2) close(devnull);
+			}
+			execvp(argv[0], argv);
+			_exit(127);
+		}
+		_exit(0);
+	}
+	waitpid(pid, NULL, 0);
+}
+
+bool ipc_apply_wallpaper(wm_status_t *wm, const char *path)
+{
+	if (!path || !*path) return false;
+	if (wm) safe_copy(wm->wallpaper, sizeof(wm->wallpaper), path);
+
+	const char *home = getenv("HOME");
+	if (home && *home) {
+		char dir1[512], dir2[512], cfg[512];
+		snprintf(dir1, sizeof(dir1), "%s/.config", home);
+		snprintf(dir2, sizeof(dir2), "%s/.config/curve", home);
+		snprintf(cfg, sizeof(cfg), "%s/.config/curve/wallpaper", home);
+		mkdir(dir1, 0755);
+		mkdir(dir2, 0755);
+		FILE *fp = fopen(cfg, "w");
+		if (fp) {
+			fprintf(fp, "%s\n", path);
+			fclose(fp);
+		}
+	}
+
+	char cmd[768];
+	snprintf(cmd, sizeof(cmd), "wallpaper %s", path);
+	if (!ipc_wm_send_cmd(cmd, NULL, 0)) {
+		char *argv[] = { "curvewm-ctl", "wallpaper", (char *)path, NULL };
+		spawn_argv_bg(argv);
+	}
+	return true;
 }

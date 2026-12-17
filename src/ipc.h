@@ -13,7 +13,9 @@ typedef struct wm_status {
 	uint32_t ws_occupied;   /* bitmask */
 	char layout[24];        /* "master-stack", "gapless", "floating" */
 	bool theme_light;       /* theme=light -> true, dark -> false */
+	int brightness;         /* 5..100 real output/gamma brightness */
 	int scrim;              /* 0..100 */
+	char wallpaper[512];    /* current wallpaper absolute path */
 	int bar_height;         /* default 38 */
 	bool bar_visible;
 	uint64_t focused_id;
@@ -25,6 +27,15 @@ typedef struct wm_status {
 	bool focused_minimized;
 	int window_count;
 	char apps_running[512]; /* comma-separated unique app_ids */
+
+	/* Multi-monitor output state */
+	int output_count;
+	char active_output[64];
+	bool has_active_output_geom;
+	int active_out_x;
+	int active_out_y;
+	int active_out_w;
+	int active_out_h;
 } wm_status_t;
 
 typedef struct quick_state {
@@ -78,5 +89,8 @@ void ipc_toggle_dnd(quick_state_t *qs);
 void ipc_set_volume(quick_state_t *qs, int pct);
 void ipc_toggle_mute(quick_state_t *qs);
 void ipc_set_brightness(quick_state_t *qs, wm_status_t *wm, int pct);
+void ipc_toggle_theme(wm_status_t *wm);
+bool ipc_get_current_wallpaper(const wm_status_t *wm, char *out, size_t cap);
+bool ipc_apply_wallpaper(wm_status_t *wm, const char *path);
 
 #endif /* CURVE_SHELL_IPC_H */

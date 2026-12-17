@@ -10,7 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <xcb/randr.h>
+#include <xcb/shape.h>
 #include <xcb/xcb.h>
 #include <xcb/xcb_keysyms.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -32,19 +35,38 @@ typedef struct x11_ctx {
 	int scr_w;
 	int scr_h;
 	uint8_t depth;
+	bool has_shape;
+	bool has_randr;
+
+	xcb_atom_t atom_xrootpmap;
+	xcb_atom_t atom_esetroot;
+
+	/* Offscreen backbuffer pixmap for atomic tear-free xcb_copy_area blits */
+	xcb_pixmap_t back_pmap;
+	int back_w;
+	int back_h;
 
 	/* Popover override-redirect window */
 	xcb_window_t pop_win;
 	bool pop_mapped;
 	int card_x, card_y, card_w, card_h;
+	int prev_pop_x, prev_pop_y, prev_pop_w, prev_pop_h;
 	uint32_t *pop_pixels;
+	uint32_t *pop_bg;
 	int pop_cap;
 
 	/* Radial corner dock override-redirect window */
 	xcb_window_t dock_win;
 	bool dock_mapped;
-	int dock_size;
+	int dock_x, dock_y, dock_size;
+	int prev_dock_x, prev_dock_y, prev_dock_size;
 	uint32_t *dock_pixels;
+	uint32_t *dock_bg_cache; /* DOCK_EXPANDED_SIZE x DOCK_EXPANDED_SIZE corner wallpaper cache */
+	int dock_bg_mon_x, dock_bg_mon_y, dock_bg_mon_w, dock_bg_mon_h;
+	bool dock_bg_valid;
+
+	uint64_t last_bg_poll_ms;
+	time_t last_theme_mtime;
 
 	shell_state_t *st;
 	const ui_fonts_t *fonts;
@@ -52,45 +74,319 @@ typedef struct x11_ctx {
 	bool quit;
 } x11_ctx_t;
 
-/* Flatten ARGB premultiplied pixels onto opaque backdrop for 24-bit X11 visuals */
-static void put_argb_to_window(x11_ctx_t *ctx, xcb_window_t win,
-                               uint32_t *pixels, int w, int h, uint32_t opaque_bg)
+static xcb_atom_t intern_atom(xcb_connection_t *conn, const char *name)
 {
-	if (!pixels || w <= 0 || h <= 0) return;
-	uint32_t br = (opaque_bg >> 16) & 0xFFu;
-	uint32_t bg = (opaque_bg >> 8) & 0xFFu;
-	uint32_t bb = opaque_bg & 0xFFu;
+	xcb_intern_atom_cookie_t ck = xcb_intern_atom(conn, 0, (uint16_t)strlen(name), name);
+	xcb_intern_atom_reply_t *rep = xcb_intern_atom_reply(conn, ck, NULL);
+	if (!rep) return XCB_ATOM_NONE;
+	xcb_atom_t a = rep->atom;
+	free(rep);
+	return a;
+}
 
-	if (ctx->depth == 24) {
-		size_t n = (size_t)w * (size_t)h;
-		for (size_t i = 0; i < n; i++) {
-			uint32_t p = pixels[i];
-			uint32_t a = (p >> 24) & 0xFFu;
-			if (a < 255) {
-				uint32_t r = (p >> 16) & 0xFFu;
-				uint32_t g = (p >> 8) & 0xFFu;
-				uint32_t b = p & 0xFFu;
-				uint32_t inv = 255u - a;
-				r = r + (br * inv + 127u) / 255u;
-				g = g + (bg * inv + 127u) / 255u;
-				b = b + (bb * inv + 127u) / 255u;
-				if (r > 255u) r = 255u;
-				if (g > 255u) g = 255u;
-				if (b > 255u) b = 255u;
-				pixels[i] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
+static xcb_pixmap_t query_root_wallpaper_pixmap(x11_ctx_t *ctx)
+{
+	xcb_atom_t atoms[2] = { ctx->atom_xrootpmap, ctx->atom_esetroot };
+	for (int i = 0; i < 2; i++) {
+		if (atoms[i] == XCB_ATOM_NONE) continue;
+		xcb_get_property_cookie_t ck = xcb_get_property(
+			ctx->conn, 0, ctx->screen->root, atoms[i], XCB_ATOM_PIXMAP, 0, 1);
+		xcb_get_property_reply_t *rep = xcb_get_property_reply(ctx->conn, ck, NULL);
+		if (rep) {
+			xcb_pixmap_t pmap = XCB_NONE;
+			if (rep->type == XCB_ATOM_PIXMAP && rep->format == 32 &&
+			    xcb_get_property_value_length(rep) >= 4) {
+				pmap = *(const xcb_pixmap_t *)xcb_get_property_value(rep);
+			}
+			free(rep);
+			if (pmap != XCB_NONE)
+				return pmap;
+		}
+	}
+	return XCB_NONE;
+}
+
+/* Sample a (w x h) region at root coordinates (rx, ry) from _XROOTPMAP_ID
+ * (or fallback drawable) into 0xFFRRGGBB pixels. */
+static bool sample_drawable_rect(x11_ctx_t *ctx, xcb_drawable_t draw,
+                                 int rx, int ry, int w, int h,
+                                 uint32_t *out_rgb, uint32_t fallback_rgb)
+{
+	if (!out_rgb || w <= 0 || h <= 0) return false;
+	for (int i = 0; i < w * h; i++)
+		out_rgb[i] = 0xFF000000u | (fallback_rgb & 0x00FFFFFFu);
+
+	if (draw == XCB_NONE) return false;
+
+	/* Clamp sample region strictly inside screen bounds so X11 never returns BadMatch */
+	int sx0 = rx < 0 ? 0 : rx;
+	int sy0 = ry < 0 ? 0 : ry;
+	int sx1 = (rx + w) > ctx->scr_w ? ctx->scr_w : (rx + w);
+	int sy1 = (ry + h) > ctx->scr_h ? ctx->scr_h : (ry + h);
+	int sw = sx1 - sx0;
+	int sh = sy1 - sy0;
+	if (sw <= 0 || sh <= 0) return false;
+
+	xcb_get_image_cookie_t ck = xcb_get_image(
+		ctx->conn, XCB_IMAGE_FORMAT_Z_PIXMAP, draw,
+		(int16_t)sx0, (int16_t)sy0, (uint16_t)sw, (uint16_t)sh, ~0u);
+	xcb_get_image_reply_t *rep = xcb_get_image_reply(ctx->conn, ck, NULL);
+	if (!rep) return false;
+
+	const uint8_t *data = xcb_get_image_data(rep);
+	int len = xcb_get_image_data_length(rep);
+	int stride = sh > 0 ? (len / sh) : 0;
+	bool ok = false;
+
+	if (data && stride >= sw * 4) {
+		for (int y = 0; y < sh; y++) {
+			const uint8_t *srow = data + (size_t)y * (size_t)stride;
+			uint32_t *drow = out_rgb + (size_t)(sy0 - ry + y) * (size_t)w + (size_t)(sx0 - rx);
+			for (int x = 0; x < sw; x++) {
+				uint32_t b = srow[x * 4 + 0];
+				uint32_t g = srow[x * 4 + 1];
+				uint32_t r = srow[x * 4 + 2];
+				drow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+			}
+		}
+		ok = true;
+	} else if (data && stride >= sw * 3) {
+		for (int y = 0; y < sh; y++) {
+			const uint8_t *srow = data + (size_t)y * (size_t)stride;
+			uint32_t *drow = out_rgb + (size_t)(sy0 - ry + y) * (size_t)w + (size_t)(sx0 - rx);
+			for (int x = 0; x < sw; x++) {
+				uint32_t b = srow[x * 3 + 0];
+				uint32_t g = srow[x * 3 + 1];
+				uint32_t r = srow[x * 3 + 2];
+				drow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+			}
+		}
+		ok = true;
+	}
+
+	free(rep);
+	return ok;
+}
+
+/* Determine active monitor geometry on X11 (via curvewm-ctl status or XRandR fallback) */
+static void x11_get_active_monitor(x11_ctx_t *ctx, int *mx, int *my, int *mw, int *mh)
+{
+	if (ctx->st->wm.has_active_output_geom &&
+	    ctx->st->wm.active_out_w > 0 && ctx->st->wm.active_out_h > 0) {
+		*mx = ctx->st->wm.active_out_x;
+		*my = ctx->st->wm.active_out_y;
+		*mw = ctx->st->wm.active_out_w;
+		*mh = ctx->st->wm.active_out_h;
+		return;
+	}
+
+	if (ctx->has_randr) {
+		int px = ctx->scr_w / 2, py = ctx->scr_h / 2;
+		xcb_query_pointer_reply_t *prep = xcb_query_pointer_reply(
+			ctx->conn, xcb_query_pointer(ctx->conn, ctx->screen->root), NULL);
+		if (prep) {
+			px = prep->root_x;
+			py = prep->root_y;
+			free(prep);
+		}
+
+		xcb_randr_get_screen_resources_current_reply_t *res =
+			xcb_randr_get_screen_resources_current_reply(
+				ctx->conn,
+				xcb_randr_get_screen_resources_current(ctx->conn, ctx->screen->root),
+				NULL);
+		if (res) {
+			int nc = xcb_randr_get_screen_resources_current_crtcs_length(res);
+			xcb_randr_crtc_t *crtcs = xcb_randr_get_screen_resources_current_crtcs(res);
+			bool found = false;
+			int first_x = 0, first_y = 0, first_w = 0, first_h = 0;
+			for (int i = 0; i < nc; i++) {
+				xcb_randr_get_crtc_info_reply_t *ci = xcb_randr_get_crtc_info_reply(
+					ctx->conn, xcb_randr_get_crtc_info(ctx->conn, crtcs[i], XCB_CURRENT_TIME), NULL);
+				if (!ci) continue;
+				if (ci->width > 0 && ci->height > 0 && ci->num_outputs > 0) {
+					if (first_w == 0) {
+						first_x = ci->x; first_y = ci->y;
+						first_w = ci->width; first_h = ci->height;
+					}
+					if (px >= ci->x && px < ci->x + (int)ci->width &&
+					    py >= ci->y && py < ci->y + (int)ci->height) {
+						*mx = ci->x; *my = ci->y;
+						*mw = ci->width; *mh = ci->height;
+						found = true;
+						free(ci);
+						break;
+					}
+				}
+				free(ci);
+			}
+			free(res);
+			if (found) return;
+			if (first_w > 0 && first_h > 0) {
+				*mx = first_x; *my = first_y;
+				*mw = first_w; *mh = first_h;
+				return;
 			}
 		}
 	}
 
-	/* Upload in horizontal bands to stay well under X11 max-request-length */
+	*mx = 0;
+	*my = 0;
+	*mw = ctx->scr_w;
+	*mh = ctx->scr_h;
+}
+
+/* Refresh the DOCK_EXPANDED_SIZE x DOCK_EXPANDED_SIZE bottom-right wallpaper cache
+ * from _XROOTPMAP_ID (or pre-map root fallback when dock_win is not obscuring it). */
+static void x11_refresh_dock_bg_cache(x11_ctx_t *ctx, int mon_x, int mon_y,
+                                      int mon_w, int mon_h, bool allow_root_fallback)
+{
+	if (!ctx->dock_bg_cache) return;
+	const curve_theme_t *t = shell_state_theme(ctx->st);
+	int bx = mon_x + mon_w - DOCK_EXPANDED_SIZE;
+	int by = mon_y + mon_h - DOCK_EXPANDED_SIZE;
+
+	xcb_pixmap_t pmap = query_root_wallpaper_pixmap(ctx);
+	if (pmap != XCB_NONE) {
+		if (sample_drawable_rect(ctx, pmap, bx, by,
+		                         DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE,
+		                         ctx->dock_bg_cache, t->bg_popover)) {
+			ctx->dock_bg_mon_x = mon_x;
+			ctx->dock_bg_mon_y = mon_y;
+			ctx->dock_bg_mon_w = mon_w;
+			ctx->dock_bg_mon_h = mon_h;
+			ctx->dock_bg_valid = true;
+			return;
+		}
+	}
+
+	if (allow_root_fallback && !ctx->dock_mapped) {
+		if (sample_drawable_rect(ctx, ctx->screen->root, bx, by,
+		                         DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE,
+		                         ctx->dock_bg_cache, t->bg_popover)) {
+			ctx->dock_bg_mon_x = mon_x;
+			ctx->dock_bg_mon_y = mon_y;
+			ctx->dock_bg_mon_w = mon_w;
+			ctx->dock_bg_mon_h = mon_h;
+			ctx->dock_bg_valid = true;
+			return;
+		}
+	}
+
+	if (!ctx->dock_bg_valid) {
+		for (int i = 0; i < DOCK_EXPANDED_SIZE * DOCK_EXPANDED_SIZE; i++)
+			ctx->dock_bg_cache[i] = t->bg_popover | 0xFF000000u;
+	}
+}
+
+/* Apply YXBanded XShape BOUNDING and INPUT rectangles derived from alpha >= 16.
+ * Eliminates rectangular X11 window occlusion and passes outside clicks through! */
+static void x11_apply_window_shape(x11_ctx_t *ctx, xcb_window_t win,
+                                   const uint32_t *premul_pixels, int w, int h,
+                                   bool add_corner_hotzone)
+{
+	if (!ctx->has_shape || !premul_pixels || w <= 0 || h <= 0)
+		return;
+
+	size_t cap = (size_t)h * 4u + 8u;
+	xcb_rectangle_t *rects = malloc(cap * sizeof(xcb_rectangle_t));
+	if (!rects) return;
+
+	uint32_t n = 0;
+	for (int y = 0; y < h; y++) {
+		const uint32_t *row = premul_pixels + (size_t)y * (size_t)w;
+		int x = 0;
+		while (x < w) {
+			while (x < w && ((row[x] >> 24) & 0xFFu) < 16u)
+				x++;
+			if (x >= w) break;
+			int x0 = x;
+			while (x < w && ((row[x] >> 24) & 0xFFu) >= 16u)
+				x++;
+			if (n < cap) {
+				rects[n].x = (int16_t)x0;
+				rects[n].y = (int16_t)y;
+				rects[n].width = (uint16_t)(x - x0);
+				rects[n].height = 1;
+				n++;
+			}
+		}
+	}
+
+	xcb_shape_rectangles(ctx->conn, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_BOUNDING,
+	                     XCB_CLIP_ORDERING_UNSORTED, win, 0, 0, n, rects);
+
+	if (add_corner_hotzone && w >= 8 && h >= 8 && n < cap) {
+		rects[n].x = (int16_t)(w - 8);
+		rects[n].y = (int16_t)(h - 8);
+		rects[n].width = 8;
+		rects[n].height = 8;
+		n++;
+	}
+	xcb_shape_rectangles(ctx->conn, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_INPUT,
+	                     XCB_CLIP_ORDERING_UNSORTED, win, 0, 0, n, rects);
+	free(rects);
+}
+
+/* Composite premultiplied ARGB pixels over sampled wallpaper backdrop (or opaque fallback),
+ * upload to offscreen back_pmap, and atomically blit via xcb_copy_area. */
+static void blit_composited_to_window(x11_ctx_t *ctx, xcb_window_t win,
+                                      uint32_t *pixels, const uint32_t *bg_pixels,
+                                      int bg_stride, int w, int h, uint32_t fallback_bg)
+{
+	if (!pixels || w <= 0 || h <= 0) return;
+	uint32_t fbr = (fallback_bg >> 16) & 0xFFu;
+	uint32_t fbg = (fallback_bg >> 8) & 0xFFu;
+	uint32_t fbb = fallback_bg & 0xFFu;
+
+	if (ctx->depth == 24) {
+		for (int y = 0; y < h; y++) {
+			uint32_t *row = pixels + (size_t)y * (size_t)w;
+			const uint32_t *brow = bg_pixels ? (bg_pixels + (size_t)y * (size_t)bg_stride) : NULL;
+			for (int x = 0; x < w; x++) {
+				uint32_t p = row[x];
+				uint32_t a = (p >> 24) & 0xFFu;
+				if (a < 255u) {
+					uint32_t br = brow ? ((brow[x] >> 16) & 0xFFu) : fbr;
+					uint32_t bg = brow ? ((brow[x] >> 8) & 0xFFu)  : fbg;
+					uint32_t bb = brow ? (brow[x] & 0xFFu)         : fbb;
+					uint32_t r = (p >> 16) & 0xFFu;
+					uint32_t g = (p >> 8) & 0xFFu;
+					uint32_t b = p & 0xFFu;
+					uint32_t inv = 255u - a;
+					r = r + (br * inv + 127u) / 255u;
+					g = g + (bg * inv + 127u) / 255u;
+					b = b + (bb * inv + 127u) / 255u;
+					if (r > 255u) r = 255u;
+					if (g > 255u) g = 255u;
+					if (b > 255u) b = 255u;
+					row[x] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
+				}
+			}
+		}
+	}
+
+	if (ctx->back_w < w || ctx->back_h < h) {
+		if (ctx->back_pmap)
+			xcb_free_pixmap(ctx->conn, ctx->back_pmap);
+		ctx->back_w = w > 384 ? w : 384;
+		ctx->back_h = h > 420 ? h : 420;
+		ctx->back_pmap = xcb_generate_id(ctx->conn);
+		xcb_create_pixmap(ctx->conn, ctx->depth, ctx->back_pmap, ctx->screen->root,
+		                  (uint16_t)ctx->back_w, (uint16_t)ctx->back_h);
+	}
+
 	int band_rows = 64;
 	for (int y = 0; y < h; y += band_rows) {
 		int rows = (y + band_rows <= h) ? band_rows : (h - y);
-		xcb_put_image(ctx->conn, XCB_IMAGE_FORMAT_Z_PIXMAP, win, ctx->gc,
+		xcb_put_image(ctx->conn, XCB_IMAGE_FORMAT_Z_PIXMAP, ctx->back_pmap, ctx->gc,
 		              (uint16_t)w, (uint16_t)rows, 0, (int16_t)y, 0, ctx->depth,
 		              (uint32_t)(w * rows * 4),
 		              (const uint8_t *)(pixels + (size_t)y * (size_t)w));
 	}
+	/* Single atomic server-side copy prevents any band-upload tearing on hover */
+	xcb_copy_area(ctx->conn, ctx->back_pmap, win, ctx->gc,
+	              0, 0, 0, 0, (uint16_t)w, (uint16_t)h);
 	xcb_flush(ctx->conn);
 }
 
@@ -113,77 +409,154 @@ static void x11_pop_render(x11_ctx_t *ctx)
 		return;
 	}
 
-	view_card_rect(ctx->st, ctx->scr_w, ctx->scr_h,
-	               &ctx->card_x, &ctx->card_y, &ctx->card_w, &ctx->card_h);
+	int mon_x = 0, mon_y = 0, mon_w = ctx->scr_w, mon_h = ctx->scr_h;
+	x11_get_active_monitor(ctx, &mon_x, &mon_y, &mon_w, &mon_h);
+
+	int rel_x = 0, rel_y = 0;
+	view_card_rect(ctx->st, mon_w, mon_h,
+	               &rel_x, &rel_y, &ctx->card_w, &ctx->card_h);
+	ctx->card_x = mon_x + rel_x;
+	ctx->card_y = mon_y + rel_y;
 	if (ctx->card_w <= 0 || ctx->card_h <= 0) return;
 
 	int need = ctx->card_w * ctx->card_h;
 	if (need > ctx->pop_cap) {
 		free(ctx->pop_pixels);
+		free(ctx->pop_bg);
 		ctx->pop_pixels = malloc((size_t)need * sizeof(uint32_t));
-		ctx->pop_cap = ctx->pop_pixels ? need : 0;
+		ctx->pop_bg = malloc((size_t)need * sizeof(uint32_t));
+		ctx->pop_cap = (ctx->pop_pixels && ctx->pop_bg) ? need : 0;
 	}
-	if (!ctx->pop_pixels) return;
+	if (!ctx->pop_pixels || !ctx->pop_bg) return;
 
-	uint32_t vals[5] = {
-		(uint32_t)ctx->card_x, (uint32_t)ctx->card_y,
-		(uint32_t)ctx->card_w, (uint32_t)ctx->card_h,
-		XCB_STACK_MODE_ABOVE
-	};
-	xcb_configure_window(ctx->conn, ctx->pop_win,
-	                     XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
-	                     XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT |
-	                     XCB_CONFIG_WINDOW_STACK_MODE, vals);
+	bool geom_changed = (!ctx->pop_mapped ||
+	                     ctx->card_x != ctx->prev_pop_x ||
+	                     ctx->card_y != ctx->prev_pop_y ||
+	                     ctx->card_w != ctx->prev_pop_w ||
+	                     ctx->card_h != ctx->prev_pop_h);
 
-	if (!ctx->pop_mapped) {
-		xcb_map_window(ctx->conn, ctx->pop_win);
-		xcb_grab_pointer(ctx->conn, 1, ctx->pop_win,
-		                 XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE |
-		                 XCB_EVENT_MASK_POINTER_MOTION,
-		                 XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
-		                 XCB_NONE, XCB_NONE, XCB_CURRENT_TIME);
-		xcb_grab_keyboard(ctx->conn, 1, ctx->pop_win, XCB_CURRENT_TIME,
-		                  XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-		ctx->pop_mapped = true;
+	const curve_theme_t *t = shell_state_theme(ctx->st);
+
+	if (geom_changed) {
+		/* Sample underlying wallpaper for clean rounded corners */
+		xcb_pixmap_t pmap = query_root_wallpaper_pixmap(ctx);
+		if (pmap != XCB_NONE) {
+			sample_drawable_rect(ctx, pmap, ctx->card_x, ctx->card_y,
+			                     ctx->card_w, ctx->card_h, ctx->pop_bg, t->bg_popover);
+		} else if (!ctx->pop_mapped) {
+			sample_drawable_rect(ctx, ctx->screen->root, ctx->card_x, ctx->card_y,
+			                     ctx->card_w, ctx->card_h, ctx->pop_bg, t->bg_popover);
+		} else {
+			for (int i = 0; i < need; i++)
+				ctx->pop_bg[i] = t->bg_popover | 0xFF000000u;
+		}
+
+		uint32_t vals[5] = {
+			(uint32_t)ctx->card_x, (uint32_t)ctx->card_y,
+			(uint32_t)ctx->card_w, (uint32_t)ctx->card_h,
+			XCB_STACK_MODE_ABOVE
+		};
+		xcb_configure_window(ctx->conn, ctx->pop_win,
+		                     XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+		                     XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT |
+		                     XCB_CONFIG_WINDOW_STACK_MODE, vals);
+		ctx->prev_pop_x = ctx->card_x;
+		ctx->prev_pop_y = ctx->card_y;
+		ctx->prev_pop_w = ctx->card_w;
+		ctx->prev_pop_h = ctx->card_h;
 	}
 
 	ui_surface_t surf;
 	if (ui_surface_init(&surf, ctx->pop_pixels, ctx->card_w, ctx->card_h)) {
-		const curve_theme_t *t = shell_state_theme(ctx->st);
-		ui_clear(&surf, t->bg_popover | 0xFF000000u);
+		ui_clear(&surf, 0x00000000u);
 		view_render_popover(ctx->st, &surf, ctx->fonts, 0, 0);
 		ui_surface_fini(&surf);
-		put_argb_to_window(ctx, ctx->pop_win, ctx->pop_pixels,
-		                   ctx->card_w, ctx->card_h, t->bg_popover);
+
+		if (geom_changed) {
+			x11_apply_window_shape(ctx, ctx->pop_win, ctx->pop_pixels,
+			                       ctx->card_w, ctx->card_h, false);
+		}
+
+		if (!ctx->pop_mapped) {
+			xcb_map_window(ctx->conn, ctx->pop_win);
+			xcb_grab_pointer(ctx->conn, 1, ctx->pop_win,
+			                 XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE |
+			                 XCB_EVENT_MASK_POINTER_MOTION,
+			                 XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
+			                 XCB_NONE, XCB_NONE, XCB_CURRENT_TIME);
+			xcb_grab_keyboard(ctx->conn, 1, ctx->pop_win, XCB_CURRENT_TIME,
+			                  XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+			ctx->pop_mapped = true;
+		}
+
+		blit_composited_to_window(ctx, ctx->pop_win, ctx->pop_pixels,
+		                          ctx->pop_bg, ctx->card_w,
+		                          ctx->card_w, ctx->card_h, t->bg_popover);
 	}
 	ctx->st->want_redraw = false;
 }
 
 static void x11_dock_render(x11_ctx_t *ctx)
 {
-	if (!ctx->dock_mapped || !ctx->dock_pixels) return;
-	/* Collapsed corner cue is 20x20 on opaque 24-bit X11 so it never blocks desktop */
-	int sz = ctx->st->dock_expanded ? DOCK_EXPANDED_SIZE : 20;
-	if (sz != ctx->dock_size) {
-		ctx->dock_size = sz;
+	if (!ctx->dock_win || !ctx->dock_pixels) return;
+
+	int mon_x = 0, mon_y = 0, mon_w = ctx->scr_w, mon_h = ctx->scr_h;
+	x11_get_active_monitor(ctx, &mon_x, &mon_y, &mon_w, &mon_h);
+
+	/* Refresh underlying wallpaper patch whenever monitor changed or _XROOTPMAP_ID exists */
+	x11_refresh_dock_bg_cache(ctx, mon_x, mon_y, mon_w, mon_h, !ctx->dock_mapped);
+
+	int sz = ctx->st->dock_expanded ? DOCK_EXPANDED_SIZE : DOCK_COLLAPSED_SIZE;
+	int dx = mon_x + mon_w - sz;
+	int dy = mon_y + mon_h - sz;
+
+	bool geom_changed = (!ctx->dock_mapped ||
+	                     dx != ctx->prev_dock_x ||
+	                     dy != ctx->prev_dock_y ||
+	                     sz != ctx->prev_dock_size);
+
+	ctx->dock_x = dx;
+	ctx->dock_y = dy;
+	ctx->dock_size = sz;
+
+	ui_surface_t surf;
+	if (!ui_surface_init(&surf, ctx->dock_pixels, sz, sz))
+		return;
+
+	const curve_theme_t *t = shell_state_theme(ctx->st);
+	dock_render(ctx->st, &surf, ctx->fonts);
+	ui_surface_fini(&surf);
+
+	if (geom_changed) {
 		uint32_t vals[5] = {
-			(uint32_t)(ctx->scr_w - sz), (uint32_t)(ctx->scr_h - sz),
+			(uint32_t)dx, (uint32_t)dy,
 			(uint32_t)sz, (uint32_t)sz, XCB_STACK_MODE_ABOVE
 		};
 		xcb_configure_window(ctx->conn, ctx->dock_win,
 		                     XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
 		                     XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT |
 		                     XCB_CONFIG_WINDOW_STACK_MODE, vals);
+		x11_apply_window_shape(ctx, ctx->dock_win, ctx->dock_pixels,
+		                       sz, sz, !ctx->st->dock_expanded);
+		ctx->prev_dock_x = dx;
+		ctx->prev_dock_y = dy;
+		ctx->prev_dock_size = sz;
 	}
 
-	ui_surface_t surf;
-	if (ui_surface_init(&surf, ctx->dock_pixels, ctx->dock_size, ctx->dock_size)) {
-		const curve_theme_t *t = shell_state_theme(ctx->st);
-		dock_render(ctx->st, &surf, ctx->fonts);
-		ui_surface_fini(&surf);
-		put_argb_to_window(ctx, ctx->dock_win, ctx->dock_pixels,
-		                   ctx->dock_size, ctx->dock_size, t->bg_popover);
+	if (!ctx->dock_mapped) {
+		xcb_map_window(ctx->conn, ctx->dock_win);
+		ctx->dock_mapped = true;
 	}
+
+	/* Offset into the DOCK_EXPANDED_SIZE x DOCK_EXPANDED_SIZE corner wallpaper cache */
+	int off = DOCK_EXPANDED_SIZE - sz;
+	const uint32_t *bg_sub = ctx->dock_bg_cache
+		? (ctx->dock_bg_cache + (size_t)off * (size_t)DOCK_EXPANDED_SIZE + (size_t)off)
+		: NULL;
+
+	blit_composited_to_window(ctx, ctx->dock_win, ctx->dock_pixels,
+	                          bg_sub, DOCK_EXPANDED_SIZE,
+	                          sz, sz, t->bg_popover);
 	ctx->st->want_dock_redraw = false;
 }
 
@@ -193,23 +566,63 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 	switch (type) {
 	case XCB_EXPOSE: {
 		xcb_expose_event_t *e = (xcb_expose_event_t *)ev;
+		if (e->count != 0) break; /* wait for final expose in batch */
 		if (e->window == ctx->pop_win && ctx->pop_mapped)
 			ctx->st->want_redraw = true;
 		else if (e->window == ctx->dock_win && ctx->dock_mapped)
 			ctx->st->want_dock_redraw = true;
 		break;
 	}
+	case XCB_PROPERTY_NOTIFY: {
+		xcb_property_notify_event_t *e = (xcb_property_notify_event_t *)ev;
+		if (e->window == ctx->screen->root &&
+		    (e->atom == ctx->atom_xrootpmap || e->atom == ctx->atom_esetroot)) {
+			ctx->dock_bg_valid = false;
+			if (ctx->dock_mapped)
+				ctx->st->want_dock_redraw = true;
+			if (ctx->pop_mapped) {
+				ctx->prev_pop_w = 0; /* force corner re-sample */
+				ctx->st->want_redraw = true;
+			}
+		}
+		break;
+	}
+	case XCB_CONFIGURE_NOTIFY: {
+		xcb_configure_notify_event_t *e = (xcb_configure_notify_event_t *)ev;
+		if (e->window == ctx->screen->root) {
+			ctx->scr_w = e->width;
+			ctx->scr_h = e->height;
+			ctx->dock_bg_valid = false;
+			if (ctx->dock_mapped)
+				ctx->st->want_dock_redraw = true;
+			if (ctx->pop_mapped)
+				ctx->st->want_redraw = true;
+		}
+		break;
+	}
 	case XCB_ENTER_NOTIFY: {
 		xcb_enter_notify_event_t *e = (xcb_enter_notify_event_t *)ev;
-		if (e->event == ctx->dock_win) {
+		if (!ctx->pop_mapped && e->event == ctx->dock_win) {
 			dock_pointer_move(ctx->st, e->event_x, e->event_y, ctx->dock_size, ctx->dock_size);
 		}
 		break;
 	}
 	case XCB_LEAVE_NOTIFY: {
 		xcb_leave_notify_event_t *e = (xcb_leave_notify_event_t *)ev;
-		if (e->event == ctx->dock_win && e->detail != XCB_NOTIFY_DETAIL_INFERIOR) {
-			dock_pointer_leave(ctx->st);
+		if (e->event == ctx->dock_win &&
+		    e->mode == XCB_NOTIFY_MODE_NORMAL &&
+		    e->detail != XCB_NOTIFY_DETAIL_INFERIOR) {
+			/* Verify cursor genuinely left the target dock region before collapsing
+			 * (prevents spurious LeaveNotify during 30->164 window resize!). */
+			int target_sz = ctx->st->dock_expanded ? DOCK_EXPANDED_SIZE : DOCK_COLLAPSED_SIZE;
+			int mon_x = 0, mon_y = 0, mon_w = ctx->scr_w, mon_h = ctx->scr_h;
+			x11_get_active_monitor(ctx, &mon_x, &mon_y, &mon_w, &mon_h);
+			int tx0 = mon_x + mon_w - target_sz;
+			int ty0 = mon_y + mon_h - target_sz;
+			if (e->root_x < tx0 || e->root_y < ty0 ||
+			    e->root_x >= mon_x + mon_w || e->root_y >= mon_y + mon_h) {
+				dock_pointer_leave(ctx->st);
+			}
 		}
 		break;
 	}
@@ -237,7 +650,7 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 			int ry = e->root_y - ctx->card_y;
 			bool inside = (rx >= 0 && rx < ctx->card_w && ry >= 0 && ry < ctx->card_h);
 			if (pressed && !inside && !ctx->st->dragging_vol && !ctx->st->dragging_bright) {
-				ctx->st->want_dismiss = true;
+				shell_notify_outside_dismiss(ctx->st);
 				break;
 			}
 			if (e->detail >= 1 && e->detail <= 3)
@@ -267,6 +680,42 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 	}
 	default:
 		break;
+	}
+}
+
+static void check_bg_updates_x11(x11_ctx_t *ctx)
+{
+	uint64_t now = shell_now_ms();
+	if (now - ctx->last_bg_poll_ms < 1000ULL)
+		return;
+	ctx->last_bg_poll_ms = now;
+
+	bool need_wm = (ctx->st->wm.output_count > 1);
+	const char *home = getenv("HOME");
+	if (home && *home) {
+		char tpath[512];
+		snprintf(tpath, sizeof(tpath), "%s/.config/curve/theme", home);
+		struct stat st;
+		if (stat(tpath, &st) == 0 && st.st_mtime != ctx->last_theme_mtime) {
+			ctx->last_theme_mtime = st.st_mtime;
+			need_wm = true;
+		}
+	}
+
+	if (need_wm) {
+		bool old_light = ctx->st->wm.theme_light;
+		int old_ox = ctx->st->wm.active_out_x;
+		int old_oy = ctx->st->wm.active_out_y;
+		if (ipc_wm_get_status(&ctx->st->wm)) {
+			if (ctx->st->wm.theme_light != old_light) {
+				ctx->st->want_dock_redraw = true;
+				if (ctx->pop_mapped) ctx->st->want_redraw = true;
+			}
+			if (ctx->dock_mapped && !ctx->st->dock_expanded &&
+			    (ctx->st->wm.active_out_x != old_ox || ctx->st->wm.active_out_y != old_oy)) {
+				ctx->st->want_dock_redraw = true;
+			}
+		}
 	}
 }
 
@@ -320,13 +769,28 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 	ctx.depth = ctx.screen->root_depth;
 	ctx.keysyms = xcb_key_symbols_alloc(ctx.conn);
 
+	const xcb_query_extension_reply_t *shape_ext = xcb_get_extension_data(ctx.conn, &xcb_shape_id);
+	ctx.has_shape = (shape_ext && shape_ext->present);
+	const xcb_query_extension_reply_t *randr_ext = xcb_get_extension_data(ctx.conn, &xcb_randr_id);
+	ctx.has_randr = (randr_ext && randr_ext->present);
+
+	ctx.atom_xrootpmap = intern_atom(ctx.conn, "_XROOTPMAP_ID");
+	ctx.atom_esetroot  = intern_atom(ctx.conn, "ESETROOT_PMAP_ID");
+
+	/* Watch root window property changes (_XROOTPMAP_ID live wallpaper updates) */
+	{
+		uint32_t root_ev = XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+		xcb_change_window_attributes(ctx.conn, ctx.screen->root, XCB_CW_EVENT_MASK, &root_ev);
+	}
+
 	ctx.gc = xcb_generate_id(ctx.conn);
 	xcb_create_gc(ctx.conn, ctx.gc, ctx.screen->root, 0, NULL);
 
-	/* Create popover override-redirect window */
-	uint32_t pop_mask = XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK;
+	/* Create popover override-redirect window with XCB_BACK_PIXMAP_NONE
+	 * so X11 never flashes a solid dark square on map or resize! */
+	uint32_t pop_mask = XCB_CW_BACK_PIXMAP | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK;
 	uint32_t pop_vals[3] = {
-		0x181416u, 1u,
+		XCB_BACK_PIXMAP_NONE, 1u,
 		XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS |
 		XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION |
 		XCB_EVENT_MASK_KEY_PRESS
@@ -336,25 +800,32 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 	                  10, 46, 300, 300, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
 	                  ctx.screen->root_visual, pop_mask, pop_vals);
 
-	/* Create dock override-redirect corner window */
+	/* Create dock override-redirect corner window (shaped + wallpaper-sampled) */
 	if (opts->daemon_mode || opts->dock_only) {
 		ctx.dock_pixels = malloc((size_t)DOCK_EXPANDED_SIZE * DOCK_EXPANDED_SIZE * sizeof(uint32_t));
-		ctx.dock_size = 20;
-		uint32_t dock_mask = XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK;
+		ctx.dock_bg_cache = malloc((size_t)DOCK_EXPANDED_SIZE * DOCK_EXPANDED_SIZE * sizeof(uint32_t));
+		ctx.dock_size = DOCK_COLLAPSED_SIZE;
+
+		int mon_x = 0, mon_y = 0, mon_w = ctx.scr_w, mon_h = ctx.scr_h;
+		x11_get_active_monitor(&ctx, &mon_x, &mon_y, &mon_w, &mon_h);
+		/* Snapshot clean underlying wallpaper before mapping dock_win */
+		x11_refresh_dock_bg_cache(&ctx, mon_x, mon_y, mon_w, mon_h, true);
+
+		uint32_t dock_mask = XCB_CW_BACK_PIXMAP | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK;
 		uint32_t dock_vals[3] = {
-			0x181416u, 1u,
+			XCB_BACK_PIXMAP_NONE, 1u,
 			XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_ENTER_WINDOW |
 			XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_POINTER_MOTION |
 			XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE
 		};
 		ctx.dock_win = xcb_generate_id(ctx.conn);
 		xcb_create_window(ctx.conn, XCB_COPY_FROM_PARENT, ctx.dock_win, ctx.screen->root,
-		                  (int16_t)(ctx.scr_w - 20), (int16_t)(ctx.scr_h - 20), 20, 20, 0,
+		                  (int16_t)(mon_x + mon_w - DOCK_COLLAPSED_SIZE),
+		                  (int16_t)(mon_y + mon_h - DOCK_COLLAPSED_SIZE),
+		                  DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE, 0,
 		                  XCB_WINDOW_CLASS_INPUT_OUTPUT, ctx.screen->root_visual,
 		                  dock_mask, dock_vals);
-		xcb_map_window(ctx.conn, ctx.dock_win);
-		ctx.dock_mapped = true;
-		st->want_dock_redraw = true;
+		x11_dock_render(&ctx);
 	}
 
 	if (opts->initial_view != VIEW_NONE) {
@@ -383,7 +854,7 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 			x11_pop_render(&ctx);
 		}
 
-		if (st->want_dock_redraw && ctx.dock_mapped)
+		if (st->want_dock_redraw && ctx.dock_win)
 			x11_dock_render(&ctx);
 
 		struct pollfd fds[2];
@@ -419,11 +890,15 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 		if (nfds == 2 && (fds[1].revents & POLLIN)) {
 			accept_ipc_client_x11(&ctx);
 		}
+		check_bg_updates_x11(&ctx);
 	}
 
 	x11_pop_hide(&ctx);
 	free(ctx.pop_pixels);
+	free(ctx.pop_bg);
 	free(ctx.dock_pixels);
+	free(ctx.dock_bg_cache);
+	if (ctx.back_pmap) xcb_free_pixmap(ctx.conn, ctx.back_pmap);
 	if (ctx.dock_win) xcb_destroy_window(ctx.conn, ctx.dock_win);
 	if (ctx.pop_win) xcb_destroy_window(ctx.conn, ctx.pop_win);
 	xcb_free_gc(ctx.conn, ctx.gc);

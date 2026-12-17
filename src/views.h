@@ -6,6 +6,7 @@
 #include "ipc.h"
 #include "theme.h"
 #include "ui_draw.h"
+#include "wallpapers.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,17 +17,18 @@ typedef enum shell_view {
 	VIEW_WINDOW_MENU,
 	VIEW_CALENDAR,
 	VIEW_QUICK_SETTINGS,
+	VIEW_WALLPAPER,
 } shell_view_t;
 
 typedef struct dock_item {
 	const char *id;
 	const char *label;
-	const char *cmd;      /* NULL for internal quick-settings trigger */
+	const char *cmd;      /* NULL for internal shell view trigger */
 	uint32_t glyph;
-	bool open_quick_settings;
+	shell_view_t open_view;
 } dock_item_t;
 
-#define DOCK_ITEM_COUNT 8
+#define DOCK_ITEM_COUNT 9
 
 typedef struct shell_state {
 	shell_view_t active_view;
@@ -36,6 +38,7 @@ typedef struct shell_state {
 	wm_status_t wm;
 	quick_state_t qs;
 	desktop_app_list_t apps;
+	wallpaper_list_t wallpapers;
 
 	/* App Menu state */
 	char search[64];
@@ -43,6 +46,14 @@ typedef struct shell_state {
 	int filtered_count;
 	int app_scroll;      /* row offset */
 	int app_selected;    /* index in filtered[] */
+
+	/* Wallpaper Picker state */
+	char wall_search[64];
+	int wall_filtered[MAX_WALLPAPERS];
+	int wall_filtered_count;
+	int wall_scroll;     /* row offset (2 items per row, 3 rows visible) */
+	int wall_selected;   /* index in wall_filtered[] */
+	char active_wallpaper[512];
 
 	/* Window Menu state */
 	int win_selected;    /* 0..4 */
@@ -58,11 +69,17 @@ typedef struct shell_state {
 	int today_day;
 	char tz_label[32];
 
-	/* Pointer interaction */
+	/* Pointer interaction & discrete hover dirty tracking */
 	int hover_x;
 	int hover_y;
+	int hover_id;
 	bool dragging_vol;
 	bool dragging_bright;
+
+	/* Monotonic timestamps (ms) for outside-click / top-bar toggle debounce */
+	uint64_t view_opened_ms;
+	uint64_t last_outside_dismiss_ms;
+	shell_view_t last_outside_dismiss_view;
 
 	/* Radial Corner Dock state */
 	bool dock_expanded;
@@ -82,20 +99,28 @@ typedef struct shell_state {
 int cal_days_in_month(int year, int month);
 int cal_first_weekday_mon(int year, int month); /* 0=Mon .. 6=Sun */
 
+/* Monotonic clock helper in milliseconds */
+uint64_t shell_now_ms(void);
+
 /* Lifecycle & state refresh */
 shell_view_t shell_parse_view_name(const char *name);
 const char *shell_view_to_name(shell_view_t v);
 void shell_state_init(shell_state_t *st);
+void shell_state_fini(shell_state_t *st);
 void shell_state_open_view(shell_state_t *st, shell_view_t view);
 void shell_state_refresh(shell_state_t *st);
+bool shell_notify_outside_dismiss(shell_state_t *st);
 const curve_theme_t *shell_state_theme(const shell_state_t *st);
 
 /* Card geometry for active popover within an output of (out_w, out_h) */
 void view_card_rect(const shell_state_t *st, int out_w, int out_h,
                     int *x, int *y, int *w, int *h);
 
+/* Discrete hovered widget identifier (-1 if over inert background) */
+int view_compute_hover_id(const shell_state_t *st, int rel_x, int rel_y);
+
 /* Render active popover into surface (positioned at card_x, card_y) */
-void view_render_popover(const shell_state_t *st, ui_surface_t *s,
+void view_render_popover(shell_state_t *st, ui_surface_t *s,
                          const ui_fonts_t *fonts, int card_x, int card_y);
 
 /* Pointer & keyboard events for active popover (coords relative to card origin) */
@@ -105,9 +130,11 @@ void view_pointer_button(shell_state_t *st, int rel_x, int rel_y,
 void view_pointer_scroll(shell_state_t *st, int delta_steps);
 void view_key_event(shell_state_t *st, uint32_t keysym, const char *utf8);
 
-/* Radial Corner Dock rendering & input */
-#define DOCK_COLLAPSED_SIZE  76
-#define DOCK_EXPANDED_SIZE  176
+/* Radial Corner Dock rendering & input
+ * Collapsed: 30x30 corner box containing complete 20px mini-hub circle + #EA8383 dot (5px margin).
+ * Expanded:  164x164 box containing 152px Quadrant-2 radial fan. */
+#define DOCK_COLLAPSED_SIZE  30
+#define DOCK_EXPANDED_SIZE  164
 
 void dock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *fonts);
 void dock_pointer_move(shell_state_t *st, int x, int y, int buf_w, int buf_h);

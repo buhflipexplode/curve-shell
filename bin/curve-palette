@@ -6,7 +6,7 @@
 # and categorized WORKSPACE, WM, NET, MEDIA, and POWER actions.
 set -eu
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 
 usage() {
 	cat <<'EOF'
@@ -46,6 +46,7 @@ ic_reboot=$(printf '\356\200\201')   # U+E001 reboot
 ic_power=$(printf '\356\200\200')    # U+E000 power
 ic_cal=$(printf '\356\203\207')      # U+E0C7 calendar
 ic_set=$(printf '\356\200\210')      # U+E008 settings
+ic_img=$(printf '\356\204\270')      # U+E138 app-image
 
 find_hotkey() {
 	if [ -x /usr/bin/curve-hotkey ]; then
@@ -149,7 +150,10 @@ emit_all_entries() {
 	printf '%s  [WM] Toggle Full Screen\tcurvewm-ctl fullscreen toggle\n' "$ic_full"
 	printf '%s  [WM] Float / Resize Window\tcurvewm-ctl float-resize\n' "$ic_float"
 	printf '%s  [WM] Close Focused Window\tcurvewm-ctl close\n' "$ic_close"
-	printf '%s  [WM] Toggle Dark / Light Theme\tcurvewm-ctl theme toggle\n' "$ic_theme"
+	printf '%s  [WM] Toggle Dark / Light Theme\tsh -c '\''if [ -x /usr/bin/curve-theme ]; then /usr/bin/curve-theme toggle; else curvewm-ctl theme toggle; fi'\''\n' "$ic_theme"
+	printf '%s  [WM] Switch to Light Theme\tsh -c '\''if [ -x /usr/bin/curve-theme ]; then /usr/bin/curve-theme light; else curvewm-ctl theme light; fi'\''\n' "$ic_theme"
+	printf '%s  [WM] Switch to Dark Theme\tsh -c '\''if [ -x /usr/bin/curve-theme ]; then /usr/bin/curve-theme dark; else curvewm-ctl theme dark; fi'\''\n' "$ic_theme"
+	printf '%s  [WM] Open Wallpaper Picker\tcurve-shell --wallpaper\n' "$ic_img"
 	printf '%s  [WM] Open App Menu\tcurve-shell --app-menu\n' "$ic_app"
 	printf '%s  [WM] Open Calendar\tcurve-shell --calendar\n' "$ic_cal"
 	printf '%s  [WM] Open Quick Settings\tcurve-shell --quick-settings\n' "$ic_set"
@@ -201,12 +205,12 @@ if [ $# -gt 0 ]; then
 	esac
 fi
 
-# Detect light/dark theme from curvewm-ctl if available
+# Detect light/dark theme from curvewm-ctl or ~/.config/curve/theme
 is_light=0
-if command -v curvewm-ctl >/dev/null 2>&1; then
-	if curvewm-ctl status 2>/dev/null | grep -q '^theme=light$'; then
-		is_light=1
-	fi
+if command -v curvewm-ctl >/dev/null 2>&1 && curvewm-ctl status 2>/dev/null | grep -q '^theme=light$'; then
+	is_light=1
+elif [ -r "${HOME:-/nonexistent}/.config/curve/theme" ] && grep -q 'light' "${HOME:-/nonexistent}/.config/curve/theme" 2>/dev/null; then
+	is_light=1
 fi
 
 tmpfile=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/curve-palette.XXXXXX")

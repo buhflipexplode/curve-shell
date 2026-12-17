@@ -2,8 +2,10 @@ curve-shell
 ===========
 
 Zero-toolkit 0BSD desktop shell overlays and command palette for Curve Linux,
-supporting both Wayland (wlr-layer-shell-v1) and X11 (XCB) with a shared
-pixman-1 and fcft rendering engine using Pebble 1.1.0 icon glyphs.
+supporting both Wayland (wlr-layer-shell-v1 with triple-buffered wl_shm rings)
+and X11 (XCB with XShape clipping, XRandR multi-monitor geometry, and
+_XROOTPMAP_ID wallpaper compositing) using a shared pixman-1 and fcft rendering
+engine with Pebble 1.1.0 icon glyphs and zero window drop shadows.
 
 Components
 ----------
@@ -11,18 +13,23 @@ Components
 - curve-shell: Resident daemon ($XDG_RUNTIME_DIR/curve-shell.sock) and direct
   CLI popover helper providing:
   * App Menu (340px, live keyboard search, 2-column .desktop app card grid,
-    kernel release footer, All Commands launcher)
+    kernel release footer, Wallpaper Picker and All Commands launchers)
   * Window Actions dropdown (184px, Maximize/Restore, Minimize, Full Screen,
     Float/Resize, Close via curvewm-ctl)
   * Calendar popover (288px, pure C localtime_r Mon-Sun month grid,
     Prev/Today/Next controls, timezone footer)
   * Quick Settings / Control Center (300px, user session power pill via
     curve-logout, 2x3 toggle tiles for Wi-Fi, Bluetooth, Firewall, Quiet/DND,
-    Auto-Tile, and Theme, plus Volume and Brightness sliders via curve-hotkey
-    with wallpaper scrim fallback)
-  * Bottom-Right Radial Hot-Corner Dock (18px coral corner cue expanding into
-    a 152px translucent quarter-circle orbital fan with mouse-wheel rotation
-    and live running/focused window indicators)
+    Auto-Tile, and unified Theme via curve-theme toggle, Wallpaper Picker card,
+    plus Volume and monitor Brightness sliders via curve-hotkey)
+  * Wallpaper Picker (356px, recursive scan of ~/Pictures/Wallpaper,
+    ~/Pictures/Wallpapers, and /usr/share/backgrounds/curve, JPEG/PNG/BMP/TGA
+    thumbnails via stb_image and libpng, live search filter, 2px #EA8383 active
+    border, and instant application via curvewm-ctl wallpaper)
+  * Bottom-Right Radial Hot-Corner Dock (20px complete mini-hub circle with
+    centered #EA8383 coral dot when collapsed, expanding into a 152px
+    translucent quarter-circle orbital fan with mouse-wheel rotation, X11
+    XShape bounding/input clipping, and _XROOTPMAP_ID wallpaper blending)
 
 - curve-palette: Unified command palette wrapping fuzzel (Wayland) or dmenu
   (X11) combining .desktop applications with WORKSPACE, WM, NET, MEDIA, and
@@ -32,9 +39,11 @@ Themes
 ------
 
 - Matte Dark (default): #181416 background, #211B1E surface, #2B2327 hover,
-  #32282B border, #F5ECEE primary text, #B0A0A5 secondary text, and #EA8383
+  #32282B 1px border, #F5ECEE primary text, #B0A0A5 secondary text, and #EA8383
   coral accent with #181416 dark charcoal text on solid coral (WCAG AAA).
-- Daylight Paper (automatic when curvewm theme is light).
+- Daylight Paper (automatic when curve-theme or curvewm theme is light):
+  #FFFFFF background, #F2ECEE surface, #D9CDD1 1px border, #181416 primary
+  text, and #C85656 coral accent.
 
 Build and Test
 --------------
@@ -47,4 +56,4 @@ License
 -------
 
 0BSD (see COPYING). The bundled wlr-layer-shell-unstable-v1.xml protocol
-definition is MIT-licensed.
+definition is MIT-licensed, and vendored stb_image.h is dual MIT / Unlicense.

@@ -65,6 +65,9 @@ uint32_t desktop_app_pick_glyph(const char *name, const char *icon, const char *
 	if (ci_contains(name, "music") || ci_contains(name, "audio") ||
 	    ci_contains(name, "mpv") || ci_contains(cats, "AudioVideo"))
 		return PB_MUSIC;
+	if (ci_contains(name, "wallpaper") || ci_contains(name, "background") ||
+	    ci_contains(icon, "wallpaper") || ci_contains(icon, "image"))
+		return PB_APP_IMAGE;
 	if (ci_contains(name, "logout") || ci_contains(name, "power"))
 		return PB_POWER;
 	if (ci_contains(name, "setting") || ci_contains(cats, "Settings"))
@@ -243,6 +246,7 @@ void desktop_apps_add_fallbacks(desktop_app_list_t *list)
 		{ "netui", "Network", "Wi-Fi & firewall TUI", "foot -e netui", "Network;Settings;", PB_WIFI_4 },
 		{ "bttui", "Bluetooth", "Bluetooth manager", "foot -e bttui", "Network;Settings;", PB_BLUETOOTH },
 		{ "htop", "System Monitor", "CPU & memory", "foot -e htop", "System;Monitor;", PB_ACTIVITY },
+		{ "curve-wallpaper", "Wallpapers", "Desktop picture picker", "curve-shell --wallpaper", "Settings;DesktopSettings;", PB_APP_IMAGE },
 	};
 
 	for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {

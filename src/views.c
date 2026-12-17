@@ -16,21 +16,30 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-/* Linux input button codes (BTN_LEFT=272, BTN_RIGHT=273, BTN_MIDDLE=274) */
+/* Normalized button codes */
 #define BTN_CODE_LEFT   1u
 #define BTN_CODE_MIDDLE 2u
 #define BTN_CODE_RIGHT  3u
 
 static const dock_item_t DOCK_ITEMS[DOCK_ITEM_COUNT] = {
-	{ "foot",     "Terminal", "foot",          PB_APP_TERMINAL, false },
-	{ "firefox",  "Browser",  "firefox",       PB_APP_BROWSER,  false },
-	{ "thunar",   "Files",    "thunar",        PB_APP_FILES,    false },
-	{ "htop",     "Monitor",  "foot -e htop",  PB_ACTIVITY,     false },
-	{ "palette",  "Palette",  "curve-palette", PB_SEARCH,       false },
-	{ "netui",    "NetUI",    "foot -e netui", PB_WIFI_4,       false },
-	{ "bttui",    "BTTUI",    "foot -e bttui", PB_BLUETOOTH,    false },
-	{ "settings", "Settings", NULL,            PB_SETTINGS,     true  },
+	{ "foot",      "Terminal",  "foot",          PB_APP_TERMINAL, VIEW_NONE },
+	{ "firefox",   "Browser",   "firefox",       PB_APP_BROWSER,  VIEW_NONE },
+	{ "thunar",    "Files",     "thunar",        PB_APP_FILES,    VIEW_NONE },
+	{ "htop",      "Monitor",   "foot -e htop",  PB_ACTIVITY,     VIEW_NONE },
+	{ "wallpaper", "Wallpaper", NULL,            PB_APP_IMAGE,    VIEW_WALLPAPER },
+	{ "palette",   "Palette",   "curve-palette", PB_SEARCH,       VIEW_NONE },
+	{ "netui",     "NetUI",     "foot -e netui", PB_WIFI_4,       VIEW_NONE },
+	{ "bttui",     "BTTUI",     "foot -e bttui", PB_BLUETOOTH,    VIEW_NONE },
+	{ "settings",  "Settings",  NULL,            PB_SETTINGS,     VIEW_QUICK_SETTINGS },
 };
+
+uint64_t shell_now_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 /* ---------- Pure Calendar Math ---------- */
 
@@ -108,6 +117,9 @@ shell_view_t shell_parse_view_name(const char *name)
 	if (strcmp(name, "quick-settings") == 0 || strcmp(name, "settings") == 0 ||
 	    strcmp(name, "control-center") == 0)
 		return VIEW_QUICK_SETTINGS;
+	if (strcmp(name, "wallpaper") == 0 || strcmp(name, "wallpapers") == 0 ||
+	    strcmp(name, "wallpaper-menu") == 0)
+		return VIEW_WALLPAPER;
 	return VIEW_NONE;
 }
 
@@ -118,8 +130,25 @@ const char *shell_view_to_name(shell_view_t v)
 	case VIEW_WINDOW_MENU:    return "window-menu";
 	case VIEW_CALENDAR:       return "calendar";
 	case VIEW_QUICK_SETTINGS: return "quick-settings";
+	case VIEW_WALLPAPER:      return "wallpaper";
 	default:                  return "none";
 	}
+}
+
+bool shell_notify_outside_dismiss(shell_state_t *st)
+{
+	if (!st || st->active_view == VIEW_NONE)
+		return false;
+	uint64_t now = shell_now_ms();
+	/* Ignore stale outside-click events arriving within 120ms of opening a view */
+	if (st->view_opened_ms > 0 && now >= st->view_opened_ms &&
+	    (now - st->view_opened_ms) < 120ULL) {
+		return false;
+	}
+	st->last_outside_dismiss_view = st->active_view;
+	st->last_outside_dismiss_ms = now;
+	st->want_dismiss = true;
+	return true;
 }
 
 void shell_handle_ipc_command(shell_state_t *st, const char *raw_cmd,
@@ -172,6 +201,20 @@ void shell_handle_ipc_command(shell_state_t *st, const char *raw_cmd,
 
 	if (is_toggle && st->active_view == v) {
 		st->want_dismiss = true;
+	} else if (is_toggle && st->active_view == VIEW_NONE) {
+		/* Debounce ~140ms: if clicking a top-bar pill just dismissed this exact view
+		 * via outside-click, do NOT immediately re-open it on the racing IPC toggle. */
+		uint64_t now = shell_now_ms();
+		if (v == st->last_outside_dismiss_view &&
+		    st->last_outside_dismiss_ms > 0 &&
+		    now >= st->last_outside_dismiss_ms &&
+		    (now - st->last_outside_dismiss_ms) < 140ULL) {
+			st->last_outside_dismiss_view = VIEW_NONE;
+			st->last_outside_dismiss_ms = 0;
+			snprintf(reply, cap, "OK none\n");
+			return;
+		}
+		shell_state_open_view(st, v);
 	} else {
 		shell_state_open_view(st, v);
 	}
@@ -190,17 +233,37 @@ static void refilter_apps(shell_state_t *st)
 	if (st->app_scroll < 0) st->app_scroll = 0;
 }
 
+static void refilter_wallpapers(shell_state_t *st)
+{
+	st->wall_filtered_count = wallpaper_list_filter(&st->wallpapers, st->wall_search,
+	                                                st->wall_filtered, MAX_WALLPAPERS);
+	if (st->wall_selected >= st->wall_filtered_count)
+		st->wall_selected = st->wall_filtered_count > 0 ? st->wall_filtered_count - 1 : 0;
+	if (st->wall_selected < 0) st->wall_selected = 0;
+	int max_rows = (st->wall_filtered_count + 1) / 2;
+	if (st->wall_scroll > max_rows - 3) st->wall_scroll = max_rows - 3;
+	if (st->wall_scroll < 0) st->wall_scroll = 0;
+}
+
 void shell_state_init(shell_state_t *st)
 {
 	memset(st, 0, sizeof(*st));
 	st->dock_hover_idx = -1;
 	st->hover_x = -1;
 	st->hover_y = -1;
+	st->hover_id = -1;
 	cal_set_today(st);
 	desktop_apps_load(&st->apps);
 	refilter_apps(st);
 	ipc_wm_get_status(&st->wm);
 	ipc_quick_state_refresh(&st->qs, &st->wm);
+	ipc_get_current_wallpaper(&st->wm, st->active_wallpaper, sizeof(st->active_wallpaper));
+}
+
+void shell_state_fini(shell_state_t *st)
+{
+	if (!st) return;
+	wallpaper_list_free(&st->wallpapers);
 }
 
 void shell_state_refresh(shell_state_t *st)
@@ -208,6 +271,7 @@ void shell_state_refresh(shell_state_t *st)
 	ipc_wm_get_status(&st->wm);
 	if (st->active_view == VIEW_QUICK_SETTINGS || st->active_view == VIEW_APP_MENU)
 		ipc_quick_state_refresh(&st->qs, &st->wm);
+	ipc_get_current_wallpaper(&st->wm, st->active_wallpaper, sizeof(st->active_wallpaper));
 }
 
 void shell_state_open_view(shell_state_t *st, shell_view_t view)
@@ -217,10 +281,14 @@ void shell_state_open_view(shell_state_t *st, shell_view_t view)
 	st->want_redraw = true;
 	st->hover_x = -1;
 	st->hover_y = -1;
+	st->hover_id = -1;
 	st->dragging_vol = false;
 	st->dragging_bright = false;
+	st->view_opened_ms = shell_now_ms();
 
 	ipc_wm_get_status(&st->wm);
+	ipc_get_current_wallpaper(&st->wm, st->active_wallpaper, sizeof(st->active_wallpaper));
+
 	if (view == VIEW_APP_MENU) {
 		st->search[0] = '\0';
 		st->app_scroll = 0;
@@ -234,6 +302,22 @@ void shell_state_open_view(shell_state_t *st, shell_view_t view)
 		cal_set_today(st);
 	} else if (view == VIEW_QUICK_SETTINGS) {
 		ipc_quick_state_refresh(&st->qs, &st->wm);
+	} else if (view == VIEW_WALLPAPER) {
+		st->wall_search[0] = '\0';
+		st->wall_scroll = 0;
+		st->wall_selected = 0;
+		wallpaper_list_load(&st->wallpapers);
+		refilter_wallpapers(st);
+		/* Pre-select current active wallpaper if visible */
+		for (int i = 0; i < st->wall_filtered_count; i++) {
+			const wallpaper_item_t *it = &st->wallpapers.items[st->wall_filtered[i]];
+			if (wallpaper_item_is_active(it, st->active_wallpaper)) {
+				st->wall_selected = i;
+				int row = i / 2;
+				if (row >= 3) st->wall_scroll = row - 2;
+				break;
+			}
+		}
 	}
 }
 
@@ -243,7 +327,7 @@ const curve_theme_t *shell_state_theme(const shell_state_t *st)
 	return curve_theme_get(light);
 }
 
-/* ---------- Popover Card Geometry ---------- */
+/* ---------- Popover Card Geometry (Zero Shadow Margins) ---------- */
 
 #define APP_MENU_W     340
 #define APP_MENU_H     348
@@ -252,7 +336,9 @@ const curve_theme_t *shell_state_theme(const shell_state_t *st)
 #define CAL_MENU_W     288
 #define CAL_MENU_H     316
 #define QS_MENU_W      300
-#define QS_MENU_H      360
+#define QS_MENU_H      402
+#define WALL_MENU_W    356
+#define WALL_MENU_H    404
 
 void view_card_rect(const shell_state_t *st, int out_w, int out_h,
                     int *x, int *y, int *w, int *h)
@@ -282,6 +368,11 @@ void view_card_rect(const shell_state_t *st, int out_w, int out_h,
 		ch = QS_MENU_H;
 		cx = out_w - cw - 10;
 		break;
+	case VIEW_WALLPAPER:
+		cw = WALL_MENU_W;
+		ch = WALL_MENU_H;
+		cx = (out_w - cw) / 2;
+		break;
 	default:
 		cw = 0;
 		ch = 0;
@@ -305,15 +396,122 @@ static bool pt_in(int px, int py, int x, int y, int w, int h)
 	return px >= x && px < x + w && py >= y && py < y + h;
 }
 
-/* ---------- 1. App Menu Popover (340 x 348) ---------- */
+/* Quick Settings slider & wallpaper card constants relative to card origin */
+#define SLIDER_X       42
+#define SLIDER_W      208
+#define QS_WALL_Y     248
+#define QS_WALL_H      36
+#define VOL_ROW_Y     300
+#define BRIGHT_ROW_Y  350
+
+static int win_row_y(int idx)
+{
+	if (idx < 4) return 34 + idx * 32;
+	return 172;
+}
+
+/* ---------- Discrete Hover ID Hit-Testing (Zero Redraw on Inert Motion) ---------- */
+
+int view_compute_hover_id(const shell_state_t *st, int rx, int ry)
+{
+	if (!st || rx < 0 || ry < 0)
+		return -1;
+
+	switch (st->active_view) {
+	case VIEW_APP_MENU: {
+		int gx = 12, gy = 56, col_gap = 8, row_gap = 8;
+		int card_w = (APP_MENU_W - 24 - col_gap) / 2;
+		int card_h = 52;
+		int start_idx = st->app_scroll * 2;
+		for (int slot = 0; slot < 8; slot++) {
+			if (start_idx + slot >= st->filtered_count) break;
+			int cx = gx + (slot % 2) * (card_w + col_gap);
+			int cy = gy + (slot / 2) * (card_h + row_gap);
+			if (pt_in(rx, ry, cx, cy, card_w, card_h))
+				return 100 + slot;
+		}
+		int fy = APP_MENU_H - 44;
+		int cmd_w = 94, wall_w = 88, bh = 26;
+		int cmd_x = APP_MENU_W - 12 - cmd_w;
+		int wall_x = cmd_x - 6 - wall_w;
+		int by = fy + 9;
+		if (pt_in(rx, ry, wall_x, by, wall_w, bh)) return 201;
+		if (pt_in(rx, ry, cmd_x, by, cmd_w, bh)) return 202;
+		return -1;
+	}
+	case VIEW_WINDOW_MENU: {
+		for (int i = 0; i < 5; i++) {
+			if (pt_in(rx, ry, 8, win_row_y(i), WIN_MENU_W - 16, 30))
+				return 100 + i;
+		}
+		return -1;
+	}
+	case VIEW_CALENDAR: {
+		if (pt_in(rx, ry, 168, 12, 24, 24)) return 201;
+		if (pt_in(rx, ry, 196, 12, 50, 24)) return 202;
+		if (pt_in(rx, ry, 250, 12, 24, 24)) return 203;
+		int gx = 14, grid_y = 72, cw = 36, ch = 30, gap = 2;
+		for (int cell = 0; cell < 42; cell++) {
+			int cx = gx + (cell % 7) * (cw + gap);
+			int cy = grid_y + (cell / 7) * (ch + gap);
+			if (pt_in(rx, ry, cx, cy, cw, ch))
+				return 100 + cell;
+		}
+		return -1;
+	}
+	case VIEW_QUICK_SETTINGS: {
+		int ux = 12, uy = 12, uw = QS_MENU_W - 24;
+		for (int i = 0; i < 5; i++) {
+			int bx = ux + uw - 8 - (5 - i) * 29 + 2;
+			int by = uy + 8;
+			if (pt_in(rx, ry, bx, by, 26, 26))
+				return 300 + i;
+		}
+		int gx = 12, gy = 66, tw = 134, th = 52, gap = 8;
+		for (int i = 0; i < 6; i++) {
+			int tx = gx + (i % 2) * (tw + gap);
+			int ty = gy + (i / 2) * (th + gap);
+			if (pt_in(rx, ry, tx, ty, tw, th))
+				return 100 + i;
+		}
+		if (pt_in(rx, ry, 12, QS_WALL_Y, QS_MENU_W - 24, QS_WALL_H))
+			return 250;
+		if (pt_in(rx, ry, 12, VOL_ROW_Y + 18, 24, 24))
+			return 401;
+		if (pt_in(rx, ry, 12, BRIGHT_ROW_Y + 18, 24, 24))
+			return 402;
+		return -1;
+	}
+	case VIEW_WALLPAPER: {
+		/* Refresh button in search header */
+		if (pt_in(rx, ry, WALL_MENU_W - 12 - 34, 12, 34, 34))
+			return 201;
+		int gx = 12, gy = 56, col_gap = 10, row_gap = 8;
+		int card_w = (WALL_MENU_W - 24 - col_gap) / 2; /* 161px */
+		int card_h = 96;
+		int start_idx = st->wall_scroll * 2;
+		for (int slot = 0; slot < 6; slot++) {
+			if (start_idx + slot >= st->wall_filtered_count) break;
+			int cx = gx + (slot % 2) * (card_w + col_gap);
+			int cy = gy + (slot / 2) * (card_h + row_gap);
+			if (pt_in(rx, ry, cx, cy, card_w, card_h))
+				return 100 + slot;
+		}
+		return -1;
+	}
+	default:
+		return -1;
+	}
+}
+
+/* ---------- 1. App Menu Popover (340 x 348, Zero Shadow) ---------- */
 
 static void render_app_menu(const shell_state_t *st, ui_surface_t *s,
                             const ui_fonts_t *f, int ox, int oy)
 {
 	const curve_theme_t *t = shell_state_theme(st);
 
-	/* Card backdrop + shadow + border */
-	ui_draw_shadow_round_rect(s, (float)ox, (float)oy, APP_MENU_W, APP_MENU_H, 12.0f, 10, t->shadow);
+	/* Crisp rounded panel + 1px border, zero drop shadow */
 	ui_fill_round_rect(s, (float)ox, (float)oy, APP_MENU_W, APP_MENU_H, 12.0f, t->bg_popover);
 	ui_stroke_round_rect(s, (float)ox, (float)oy, APP_MENU_W, APP_MENU_H, 12.0f, 1.0f, t->border);
 
@@ -356,7 +554,7 @@ static void render_app_menu(const shell_state_t *st, ui_surface_t *s,
 			int row = slot / 2;
 			int cx = gx + col * (card_w + col_gap);
 			int cy = gy + row * (card_h + row_gap);
-			bool hovered = pt_in(st->hover_x, st->hover_y, cx - ox, cy - oy, card_w, card_h);
+			bool hovered = (st->hover_id == 100 + slot);
 			bool selected = (fi == st->app_selected);
 
 			uint32_t bg = (hovered || selected) ? t->bg_surface_hover : t->bg_surface;
@@ -381,25 +579,37 @@ static void render_app_menu(const shell_state_t *st, ui_surface_t *s,
 		}
 	}
 
-	/* Footer divider + uname -r + "All Commands" button */
+	/* Footer divider + uname -r + "Wallpapers" + "Commands" buttons */
 	int fy = oy + APP_MENU_H - 44;
 	ui_fill_rect(s, ox + 12, fy, APP_MENU_W - 24, 1, t->border);
 
+	int cmd_w = 94, wall_w = 88, bh = 26;
+	int cmd_x = ox + APP_MENU_W - 12 - cmd_w;
+	int wall_x = cmd_x - 6 - wall_w;
+	int by = fy + 9;
+
 	int ftext_y = fy + 27;
-	ui_draw_text_ellipsize(s, f->mono, ox + 14, ftext_y, 190,
+	ui_draw_text_ellipsize(s, f->mono, ox + 14, ftext_y, wall_x - (ox + 20),
 	                       t->text_muted, st->qs.kernel_rel);
 
-	int bw = 104, bh = 26;
-	int bx = ox + APP_MENU_W - 12 - bw;
-	int by = fy + 9;
-	bool btn_hov = pt_in(st->hover_x, st->hover_y, bx - ox, by - oy, bw, bh);
-	ui_fill_round_rect(s, (float)bx, (float)by, (float)bw, (float)bh, 7.0f,
+	bool wall_hov = (st->hover_id == 201);
+	ui_fill_round_rect(s, (float)wall_x, (float)by, (float)wall_w, (float)bh, 7.0f,
+	                   wall_hov ? t->accent : t->bg_surface);
+	ui_stroke_round_rect(s, (float)wall_x, (float)by, (float)wall_w, (float)bh, 7.0f, 1.0f,
+	                     wall_hov ? t->accent : t->border);
+	ui_draw_glyph_centered(s, f->icon, (float)(wall_x + 14), (float)(by + bh / 2),
+	                       wall_hov ? t->on_accent : t->accent, PB_APP_IMAGE);
+	ui_draw_text(s, f->sans_sm, wall_x + 25, by + 17,
+	             wall_hov ? t->on_accent : t->text_primary, "Wallpaper");
+
+	bool btn_hov = (st->hover_id == 202);
+	ui_fill_round_rect(s, (float)cmd_x, (float)by, (float)cmd_w, (float)bh, 7.0f,
 	                   btn_hov ? t->accent : t->bg_surface);
-	ui_stroke_round_rect(s, (float)bx, (float)by, (float)bw, (float)bh, 7.0f, 1.0f,
+	ui_stroke_round_rect(s, (float)cmd_x, (float)by, (float)cmd_w, (float)bh, 7.0f, 1.0f,
 	                     btn_hov ? t->accent : t->border);
 	const char *lbl = "All Commands";
 	int lw = ui_measure_text(f->sans_sm, lbl);
-	ui_draw_text(s, f->sans_sm, bx + (bw - lw) / 2, by + 17,
+	ui_draw_text(s, f->sans_sm, cmd_x + (cmd_w - lw) / 2, by + 17,
 	             btn_hov ? t->on_accent : t->text_primary, lbl);
 }
 
@@ -407,7 +617,6 @@ static void click_app_menu(shell_state_t *st, int rx, int ry, uint32_t button)
 {
 	if (button != BTN_CODE_LEFT) return;
 
-	/* Grid cards */
 	int gx = 12, gy = 56, col_gap = 8, row_gap = 8;
 	int card_w = (APP_MENU_W - 24 - col_gap) / 2;
 	int card_h = 52;
@@ -419,24 +628,32 @@ static void click_app_menu(shell_state_t *st, int rx, int ry, uint32_t button)
 		int cy = gy + (slot / 2) * (card_h + row_gap);
 		if (pt_in(rx, ry, cx, cy, card_w, card_h)) {
 			const desktop_app_t *app = &st->apps.items[st->filtered[fi]];
+			if (strcmp(app->id, "curve-wallpaper") == 0) {
+				st->want_open_view = VIEW_WALLPAPER;
+				return;
+			}
 			ipc_spawn_cmd(app->exec_cmd);
 			st->want_dismiss = true;
 			return;
 		}
 	}
 
-	/* "All Commands" footer button */
 	int fy = APP_MENU_H - 44;
-	int bw = 104, bh = 26;
-	int bx = APP_MENU_W - 12 - bw;
+	int cmd_w = 94, wall_w = 88, bh = 26;
+	int cmd_x = APP_MENU_W - 12 - cmd_w;
+	int wall_x = cmd_x - 6 - wall_w;
 	int by = fy + 9;
-	if (pt_in(rx, ry, bx, by, bw, bh)) {
+	if (pt_in(rx, ry, wall_x, by, wall_w, bh)) {
+		st->want_open_view = VIEW_WALLPAPER;
+		return;
+	}
+	if (pt_in(rx, ry, cmd_x, by, cmd_w, bh)) {
 		ipc_spawn_cmd("curve-palette");
 		st->want_dismiss = true;
 	}
 }
 
-/* ---------- 2. Window Actions Dropdown (184 x 214) ---------- */
+/* ---------- 2. Window Actions Dropdown (184 x 214, Zero Shadow) ---------- */
 
 typedef struct win_action_row {
 	const char *label;
@@ -459,13 +676,6 @@ static void get_win_rows(const shell_state_t *st, win_action_row_t rows[5])
 	rows[4] = (win_action_row_t){ "Close", "Alt+Q", PB_WIN_CLOSE, true };
 }
 
-static int win_row_y(int idx)
-{
-	/* Header takes 32px; rows 0..3 are 32px each + 2px gap; divider at 166; row 4 at 174 */
-	if (idx < 4) return 34 + idx * 32;
-	return 172;
-}
-
 static void exec_win_action(shell_state_t *st, int idx)
 {
 	switch (idx) {
@@ -483,7 +693,6 @@ static void render_window_menu(const shell_state_t *st, ui_surface_t *s,
                                const ui_fonts_t *f, int ox, int oy)
 {
 	const curve_theme_t *t = shell_state_theme(st);
-	ui_draw_shadow_round_rect(s, (float)ox, (float)oy, WIN_MENU_W, WIN_MENU_H, 12.0f, 10, t->shadow);
 	ui_fill_round_rect(s, (float)ox, (float)oy, WIN_MENU_W, WIN_MENU_H, 12.0f, t->bg_popover);
 	ui_stroke_round_rect(s, (float)ox, (float)oy, WIN_MENU_W, WIN_MENU_H, 12.0f, 1.0f, t->border);
 
@@ -504,8 +713,8 @@ static void render_window_menu(const shell_state_t *st, ui_surface_t *s,
 		int rx = ox + 8;
 		int rw = WIN_MENU_W - 16;
 		int rh = 30;
-		bool hovered = pt_in(st->hover_x, st->hover_y, rx - ox, ry - oy, rw, rh);
-		bool active = hovered || (st->hover_x < 0 && st->win_selected == i);
+		bool hovered = (st->hover_id == 100 + i);
+		bool active = hovered || (st->hover_id < 0 && st->win_selected == i);
 
 		if (active) {
 			uint32_t bg = rows[i].danger ? t->accent : t->bg_surface_hover;
@@ -538,7 +747,7 @@ static void click_window_menu(shell_state_t *st, int rx, int ry, uint32_t button
 	}
 }
 
-/* ---------- 3. Calendar Popover (288 x 316) ---------- */
+/* ---------- 3. Calendar Popover (288 x 316, Zero Shadow) ---------- */
 
 static const char *MONTH_NAMES[12] = {
 	"January", "February", "March", "April", "May", "June",
@@ -575,7 +784,6 @@ static void render_calendar(const shell_state_t *st, ui_surface_t *s,
                             const ui_fonts_t *f, int ox, int oy)
 {
 	const curve_theme_t *t = shell_state_theme(st);
-	ui_draw_shadow_round_rect(s, (float)ox, (float)oy, CAL_MENU_W, CAL_MENU_H, 12.0f, 10, t->shadow);
 	ui_fill_round_rect(s, (float)ox, (float)oy, CAL_MENU_W, CAL_MENU_H, 12.0f, t->bg_popover);
 	ui_stroke_round_rect(s, (float)ox, (float)oy, CAL_MENU_W, CAL_MENU_H, 12.0f, 1.0f, t->border);
 
@@ -590,9 +798,9 @@ static void render_calendar(const shell_state_t *st, ui_surface_t *s,
 	int next_x = ox + 250, next_w = 24;
 	int btn_h  = 24;
 
-	bool h_prev = pt_in(st->hover_x, st->hover_y, prev_x - ox, btn_y - oy, prev_w, btn_h);
-	bool h_tod  = pt_in(st->hover_x, st->hover_y, tod_x - ox,  btn_y - oy, tod_w,  btn_h);
-	bool h_next = pt_in(st->hover_x, st->hover_y, next_x - ox, btn_y - oy, next_w, btn_h);
+	bool h_prev = (st->hover_id == 201);
+	bool h_tod  = (st->hover_id == 202);
+	bool h_next = (st->hover_id == 203);
 
 	ui_fill_round_rect(s, (float)prev_x, (float)btn_y, (float)prev_w, (float)btn_h, 6.0f,
 	                   h_prev ? t->bg_surface_hover : t->bg_surface);
@@ -653,7 +861,7 @@ static void render_calendar(const shell_state_t *st, ui_surface_t *s,
 
 		bool is_today = (y == st->today_year && m == st->today_month && d == st->today_day);
 		bool is_sel   = (y == st->cal_sel_year && m == st->cal_sel_month && d == st->cal_sel_day);
-		bool hovered  = pt_in(st->hover_x, st->hover_y, cx - ox, cy - oy, cw, ch);
+		bool hovered  = (st->hover_id == 100 + cell);
 
 		if (is_today) {
 			ui_fill_round_rect(s, (float)cx, (float)cy, (float)cw, (float)ch, 7.0f, t->accent);
@@ -731,7 +939,7 @@ static void click_calendar(shell_state_t *st, int rx, int ry, uint32_t button)
 	}
 }
 
-/* ---------- 4. Quick Settings / Control Center (300 x 360) ---------- */
+/* ---------- 4. Quick Settings / Control Center (300 x 402, Zero Shadow) ---------- */
 
 static const struct {
 	const char *action;
@@ -745,15 +953,9 @@ static const struct {
 	{ "poweroff", PB_POWER,   true  },
 };
 
-/* Slider track geometry relative to card origin */
-#define SLIDER_X       42
-#define SLIDER_W      208
-#define VOL_ROW_Y     256
-#define BRIGHT_ROW_Y  306
-
 static void draw_slider_row(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f,
                             int ox, int oy, int row_y, uint32_t icon_cp, bool icon_accent,
-                            const char *label, int pct, bool muted)
+                            int icon_hover_id, const char *label, int pct, bool muted)
 {
 	const curve_theme_t *t = shell_state_theme(st);
 	int ry = oy + row_y;
@@ -770,8 +972,8 @@ static void draw_slider_row(const shell_state_t *st, ui_surface_t *s, const ui_f
 	             muted ? t->text_muted : t->text_primary, pbuf);
 
 	/* Icon button */
-	int ix = ox + 12, iy = ry + 18, isz = 24;
-	bool ihov = pt_in(st->hover_x, st->hover_y, ix - ox, iy - oy, isz, isz);
+	int ix = ox + 12, iy = ry + 18;
+	bool ihov = (st->hover_id == icon_hover_id);
 	ui_fill_circle(s, (float)(ix + 12), (float)(iy + 12), 12.0f,
 	               ihov ? t->bg_surface_hover : t->bg_surface);
 	ui_draw_glyph_centered(s, f->icon, (float)(ix + 12), (float)(iy + 12),
@@ -798,11 +1000,17 @@ static void draw_slider_row(const shell_state_t *st, ui_surface_t *s, const ui_f
 	ui_fill_circle(s, kx, ky, 3.0f, t->on_accent);
 }
 
+static const char *basename_only(const char *path)
+{
+	if (!path || !*path) return "Choose picture";
+	const char *slash = strrchr(path, '/');
+	return (slash && slash[1]) ? slash + 1 : path;
+}
+
 static void render_quick_settings(const shell_state_t *st, ui_surface_t *s,
                                   const ui_fonts_t *f, int ox, int oy)
 {
 	const curve_theme_t *t = shell_state_theme(st);
-	ui_draw_shadow_round_rect(s, (float)ox, (float)oy, QS_MENU_W, QS_MENU_H, 12.0f, 10, t->shadow);
 	ui_fill_round_rect(s, (float)ox, (float)oy, QS_MENU_W, QS_MENU_H, 12.0f, t->bg_popover);
 	ui_stroke_round_rect(s, (float)ox, (float)oy, QS_MENU_W, QS_MENU_H, 12.0f, 1.0f, t->border);
 
@@ -826,7 +1034,7 @@ static void render_quick_settings(const shell_state_t *st, ui_surface_t *s,
 	for (int i = 0; i < 5; i++) {
 		int bx = ux + uw - 8 - (5 - i) * 29 + 2;
 		int by = uy + 8;
-		bool hov = pt_in(st->hover_x, st->hover_y, bx - ox, by - oy, 26, 26);
+		bool hov = (st->hover_id == 300 + i);
 		uint32_t bg = (hov && POWER_BTNS[i].danger) ? t->accent :
 		              (hov ? t->bg_surface_hover : t->bg_input);
 		uint32_t fg = (hov && POWER_BTNS[i].danger) ? t->on_accent :
@@ -871,7 +1079,7 @@ static void render_quick_settings(const shell_state_t *st, ui_surface_t *s,
 		int row = i / 2;
 		int tx = gx + col * (tw + gap);
 		int ty = gy + row * (th + gap);
-		bool hov = pt_in(st->hover_x, st->hover_y, tx - ox, ty - oy, tw, th);
+		bool hov = (st->hover_id == 100 + i);
 
 		uint32_t bg = tiles[i].active ? (hov ? t->accent_hover : t->accent) :
 		              (hov ? t->bg_surface_hover : t->bg_surface);
@@ -888,22 +1096,41 @@ static void render_quick_settings(const shell_state_t *st, ui_surface_t *s,
 		ui_draw_text_ellipsize(s, f->sans_sm,   tx + 40, ty + 39, tw - 46, fg2, tiles[i].sub);
 	}
 
+	/* Wallpaper Picker launcher card */
+	{
+		int wx = ox + 12, wy = oy + QS_WALL_Y, ww = QS_MENU_W - 24, wh = QS_WALL_H;
+		bool whov = (st->hover_id == 250);
+		ui_fill_round_rect(s, (float)wx, (float)wy, (float)ww, (float)wh, 9.0f,
+		                   whov ? t->bg_surface_hover : t->bg_surface);
+		ui_stroke_round_rect(s, (float)wx, (float)wy, (float)ww, (float)wh, 9.0f, 1.0f,
+		                     whov ? t->accent_border : t->border);
+		ui_draw_glyph_centered(s, f->icon, (float)(wx + 18), (float)(wy + wh / 2),
+		                       t->accent, PB_APP_IMAGE);
+		int wty = wy + wh / 2 + (f->sans_bold->ascent - f->sans_bold->descent) / 2;
+		ui_draw_text(s, f->sans_bold, wx + 34, wty, t->text_primary, "Wallpaper");
+
+		const char *wname = basename_only(st->active_wallpaper);
+		ui_draw_text_ellipsize(s, f->sans_sm, wx + 114, wty, ww - 140,
+		                       t->text_secondary, wname);
+		ui_draw_glyph_centered(s, f->icon, (float)(wx + ww - 14), (float)(wy + wh / 2),
+		                       t->text_muted, PB_CHEVRON_RIGHT);
+	}
+
 	/* Divider above sliders */
-	ui_fill_rect(s, ox + 12, oy + 244, QS_MENU_W - 24, 1, t->border);
+	ui_fill_rect(s, ox + 12, oy + 292, QS_MENU_W - 24, 1, t->border);
 
 	/* Volume slider */
 	uint32_t vol_ic = st->qs.vol_muted ? PB_VOLUME_MUTE :
 	                  (st->qs.vol_pct >= 66 ? PB_VOLUME_HIGH :
 	                   (st->qs.vol_pct >= 30 ? PB_VOLUME_MED : PB_VOLUME_LOW));
 	draw_slider_row(st, s, f, ox, oy, VOL_ROW_Y, vol_ic, !st->qs.vol_muted,
-	                "Volume", st->qs.vol_pct, st->qs.vol_muted);
+	                401, "Volume", st->qs.vol_pct, st->qs.vol_muted);
 
-	/* Brightness slider */
+	/* Monitor Brightness slider — ALWAYS labeled "Brightness", NEVER scrim! */
 	uint32_t br_ic = st->qs.bright_pct >= 66 ? PB_BRIGHTNESS_HIGH :
 	                 (st->qs.bright_pct >= 35 ? PB_BRIGHTNESS_MED : PB_BRIGHTNESS_LOW);
 	draw_slider_row(st, s, f, ox, oy, BRIGHT_ROW_Y, br_ic, true,
-	                st->qs.bright_hw ? "Brightness" : "Brightness (Scrim)",
-	                st->qs.bright_pct, false);
+	                402, "Brightness", st->qs.bright_pct, false);
 }
 
 static int slider_pct_from_x(int rx, int min_pct)
@@ -981,10 +1208,8 @@ static void click_quick_settings(shell_state_t *st, int rx, int ry, uint32_t but
 						strcpy(st->wm.layout, "master-stack");
 				}
 				st->want_redraw = true;
-			} else if (i == 5) { /* Theme */
-				ipc_wm_send_cmd("theme toggle", NULL, 0);
-				if (!ipc_wm_get_status(&st->wm))
-					st->wm.theme_light = !st->wm.theme_light;
+			} else if (i == 5) { /* Unified Live Theme Switcher (/usr/bin/curve-theme toggle) */
+				ipc_toggle_theme(&st->wm);
 				st->theme_override = false;
 				st->want_redraw = true;
 				st->want_dock_redraw = true;
@@ -994,6 +1219,12 @@ static void click_quick_settings(shell_state_t *st, int rx, int ry, uint32_t but
 	}
 
 	if (button != BTN_CODE_LEFT) return;
+
+	/* Wallpaper Picker card */
+	if (pt_in(rx, ry, 12, QS_WALL_Y, QS_MENU_W - 24, QS_WALL_H)) {
+		st->want_open_view = VIEW_WALLPAPER;
+		return;
+	}
 
 	/* Volume mute icon */
 	if (pt_in(rx, ry, 10, VOL_ROW_Y + 14, 28, 30)) {
@@ -1008,7 +1239,7 @@ static void click_quick_settings(shell_state_t *st, int rx, int ry, uint32_t but
 		st->want_redraw = true;
 		return;
 	}
-	/* Brightness slider track */
+	/* Monitor Brightness slider track */
 	if (pt_in(rx, ry, SLIDER_X - 6, BRIGHT_ROW_Y + 14, SLIDER_W + 46, 30)) {
 		st->dragging_bright = true;
 		ipc_set_brightness(&st->qs, &st->wm, slider_pct_from_x(rx, 5));
@@ -1017,9 +1248,187 @@ static void click_quick_settings(shell_state_t *st, int rx, int ry, uint32_t but
 	}
 }
 
+/* ---------- 5. Wallpaper Picker Shell Menu (356 x 404, Zero Shadow) ---------- */
+
+static void apply_selected_wallpaper(shell_state_t *st, int filtered_idx)
+{
+	if (filtered_idx < 0 || filtered_idx >= st->wall_filtered_count)
+		return;
+	const wallpaper_item_t *it = &st->wallpapers.items[st->wall_filtered[filtered_idx]];
+	snprintf(st->active_wallpaper, sizeof(st->active_wallpaper), "%s", it->path);
+	ipc_apply_wallpaper(&st->wm, it->path);
+	st->wall_selected = filtered_idx;
+	st->want_redraw = true;
+	st->want_dock_redraw = true;
+}
+
+static void render_wallpaper_menu(shell_state_t *st, ui_surface_t *s,
+                                  const ui_fonts_t *f, int ox, int oy)
+{
+	const curve_theme_t *t = shell_state_theme(st);
+
+	/* Crisp rounded panel + 1px border, zero drop shadow */
+	ui_fill_round_rect(s, (float)ox, (float)oy, WALL_MENU_W, WALL_MENU_H, 12.0f, t->bg_popover);
+	ui_stroke_round_rect(s, (float)ox, (float)oy, WALL_MENU_W, WALL_MENU_H, 12.0f, 1.0f, t->border);
+
+	/* Search input well + rescan button */
+	int rbtn_w = 34, rbtn_h = 34;
+	int rbtn_x = ox + WALL_MENU_W - 12 - rbtn_w;
+	int rbtn_y = oy + 12;
+
+	int sx = ox + 12, sy = oy + 12, sw = WALL_MENU_W - 24 - rbtn_w - 6, sh = 34;
+	ui_fill_round_rect(s, (float)sx, (float)sy, (float)sw, (float)sh, 8.0f, t->bg_input);
+	ui_stroke_round_rect(s, (float)sx, (float)sy, (float)sw, (float)sh, 8.0f, 1.0f,
+	                     st->wall_search[0] ? t->accent_border : t->border);
+	ui_draw_glyph_centered(s, f->icon, (float)(sx + 17), (float)(sy + sh / 2),
+	                       st->wall_search[0] ? t->accent : t->text_muted, PB_SEARCH);
+
+	int text_y = sy + sh / 2 + (f->sans->ascent - f->sans->descent) / 2;
+	if (st->wall_search[0]) {
+		int tw = ui_draw_text_ellipsize(s, f->sans, sx + 32, text_y, sw - 44,
+		                                t->text_primary, st->wall_search);
+		ui_fill_rect(s, sx + 33 + tw, sy + 9, 2, 16, t->accent);
+	} else {
+		ui_draw_text(s, f->sans, sx + 32, text_y, t->text_muted, "Filter wallpapers...");
+		ui_fill_rect(s, sx + 31, sy + 9, 2, 16, t->accent);
+	}
+
+	bool rhov = (st->hover_id == 201);
+	ui_fill_round_rect(s, (float)rbtn_x, (float)rbtn_y, (float)rbtn_w, (float)rbtn_h, 8.0f,
+	                   rhov ? t->bg_surface_hover : t->bg_surface);
+	ui_stroke_round_rect(s, (float)rbtn_x, (float)rbtn_y, (float)rbtn_w, (float)rbtn_h, 8.0f, 1.0f,
+	                     rhov ? t->accent_border : t->border);
+	ui_draw_glyph_centered(s, f->icon, (float)(rbtn_x + rbtn_w / 2), (float)(rbtn_y + rbtn_h / 2),
+	                       rhov ? t->accent : t->text_primary, PB_REFRESH);
+
+	/* 2x3 scrollable thumbnail card grid */
+	int gx = ox + 12, gy = oy + 56;
+	int col_gap = 10, row_gap = 8;
+	int card_w = (WALL_MENU_W - 24 - col_gap) / 2; /* 161px */
+	int card_h = 96;
+
+	if (st->wall_filtered_count == 0) {
+		ui_draw_glyph_centered(s, f->icon_lg, (float)(ox + WALL_MENU_W / 2), (float)(gy + 110),
+		                       t->accent, PB_APP_IMAGE);
+		const char *msg = st->wallpapers.count == 0
+			? "No wallpapers found yet"
+			: "No matching wallpapers";
+		int mw = ui_measure_text(f->sans_bold, msg);
+		ui_draw_text(s, f->sans_bold, ox + (WALL_MENU_W - mw) / 2, gy + 138,
+		             t->text_primary, msg);
+		const char *sub = "Place images in ~/Pictures/Wallpapers/";
+		int smw = ui_measure_text(f->sans_sm, sub);
+		ui_draw_text(s, f->sans_sm, ox + (WALL_MENU_W - smw) / 2, gy + 158,
+		             t->text_secondary, sub);
+	} else {
+		int start_idx = st->wall_scroll * 2;
+		for (int slot = 0; slot < 6; slot++) {
+			int fi = start_idx + slot;
+			if (fi >= st->wall_filtered_count) break;
+			wallpaper_item_t *it = &st->wallpapers.items[st->wall_filtered[fi]];
+			int col = slot % 2;
+			int row = slot / 2;
+			int cx = gx + col * (card_w + col_gap);
+			int cy = gy + row * (card_h + row_gap);
+
+			bool hovered = (st->hover_id == 100 + slot);
+			bool selected = (fi == st->wall_selected);
+			bool is_active = wallpaper_item_is_active(it, st->active_wallpaper);
+
+			uint32_t bg = (hovered || selected) ? t->bg_surface_hover : t->bg_surface;
+			ui_fill_round_rect(s, (float)cx, (float)cy, (float)card_w, (float)card_h, 9.0f, bg);
+
+			/* Thumbnail preview area (151 x 66) */
+			int tx = cx + 5, ty = cy + 5, tw = card_w - 10, th = 66;
+			if (wallpaper_ensure_thumb(it) && it->thumb_rgb) {
+				ui_blit_round_rgb(s, tx, ty, tw, th, 6.0f,
+				                  it->thumb_rgb, WALL_THUMB_W, WALL_THUMB_H);
+			} else {
+				ui_fill_round_rect(s, (float)tx, (float)ty, (float)tw, (float)th, 6.0f, t->bg_input);
+				ui_draw_glyph_centered(s, f->icon_lg, (float)(tx + tw / 2), (float)(ty + th / 2),
+				                       t->text_muted, PB_APP_IMAGE);
+			}
+
+			/* Active checkmark pill badge in top-right of thumbnail */
+			if (is_active) {
+				float bcx = (float)(tx + tw - 12);
+				float bcy = (float)(ty + 12);
+				ui_fill_circle(s, bcx, bcy, 9.0f, t->accent);
+				ui_draw_glyph_centered(s, f->icon, bcx, bcy, t->on_accent, PB_CHECK);
+			}
+
+			/* Subfolder / filename label */
+			char lbl[200];
+			if (it->folder[0] && strcasecmp(it->folder, "Pictures") != 0)
+				snprintf(lbl, sizeof(lbl), "%s / %s", it->folder, it->title);
+			else
+				snprintf(lbl, sizeof(lbl), "%s", it->title);
+			ui_draw_text_ellipsize(s, is_active ? f->sans_bold : f->sans_sm,
+			                       cx + 8, cy + 87, card_w - 16,
+			                       is_active ? t->accent : t->text_primary, lbl);
+
+			/* Crisp 2px #EA8383 border on active wallpaper; 1px border otherwise */
+			if (is_active) {
+				ui_stroke_round_rect(s, (float)cx, (float)cy, (float)card_w, (float)card_h,
+				                     9.0f, 2.0f, t->accent);
+			} else {
+				ui_stroke_round_rect(s, (float)cx, (float)cy, (float)card_w, (float)card_h,
+				                     9.0f, 1.0f, selected ? t->accent_border : t->border);
+			}
+		}
+	}
+
+	/* Footer divider + subtle ~/Pictures/Wallpapers/ hint & item counter */
+	int fy = oy + WALL_MENU_H - 36;
+	ui_fill_rect(s, ox + 12, fy, WALL_MENU_W - 24, 1, t->border);
+
+	ui_draw_glyph_centered(s, f->icon, (float)(ox + 21), (float)(fy + 18),
+	                       t->accent, PB_FOLDER);
+	if (st->wallpapers.user_count == 0) {
+		ui_draw_text_ellipsize(s, f->sans_sm, ox + 33, fy + 22, WALL_MENU_W - 96,
+		                       t->text_secondary, "Add pictures in ~/Pictures/Wallpapers/");
+	} else {
+		ui_draw_text_ellipsize(s, f->sans_sm, ox + 33, fy + 22, WALL_MENU_W - 96,
+		                       t->text_secondary, "~/Pictures/Wallpapers/");
+	}
+
+	char cbuf[32];
+	snprintf(cbuf, sizeof(cbuf), "%d/%d", st->wall_filtered_count, st->wallpapers.count);
+	int cw = ui_measure_text(f->mono, cbuf);
+	ui_draw_text(s, f->mono, ox + WALL_MENU_W - 14 - cw, fy + 22, t->text_muted, cbuf);
+}
+
+static void click_wallpaper_menu(shell_state_t *st, int rx, int ry, uint32_t button)
+{
+	if (button != BTN_CODE_LEFT) return;
+
+	/* Refresh / rescan button */
+	if (pt_in(rx, ry, WALL_MENU_W - 12 - 34, 12, 34, 34)) {
+		wallpaper_list_load(&st->wallpapers);
+		refilter_wallpapers(st);
+		st->want_redraw = true;
+		return;
+	}
+
+	int gx = 12, gy = 56, col_gap = 10, row_gap = 8;
+	int card_w = (WALL_MENU_W - 24 - col_gap) / 2;
+	int card_h = 96;
+	int start_idx = st->wall_scroll * 2;
+	for (int slot = 0; slot < 6; slot++) {
+		int fi = start_idx + slot;
+		if (fi >= st->wall_filtered_count) break;
+		int cx = gx + (slot % 2) * (card_w + col_gap);
+		int cy = gy + (slot / 2) * (card_h + row_gap);
+		if (pt_in(rx, ry, cx, cy, card_w, card_h)) {
+			apply_selected_wallpaper(st, fi);
+			return;
+		}
+	}
+}
+
 /* ---------- Public Popover Dispatch ---------- */
 
-void view_render_popover(const shell_state_t *st, ui_surface_t *s,
+void view_render_popover(shell_state_t *st, ui_surface_t *s,
                          const ui_fonts_t *fonts, int card_x, int card_y)
 {
 	switch (st->active_view) {
@@ -1027,6 +1436,7 @@ void view_render_popover(const shell_state_t *st, ui_surface_t *s,
 	case VIEW_WINDOW_MENU:    render_window_menu(st, s, fonts, card_x, card_y); break;
 	case VIEW_CALENDAR:       render_calendar(st, s, fonts, card_x, card_y); break;
 	case VIEW_QUICK_SETTINGS: render_quick_settings(st, s, fonts, card_x, card_y); break;
+	case VIEW_WALLPAPER:      render_wallpaper_menu(st, s, fonts, card_x, card_y); break;
 	default: break;
 	}
 }
@@ -1035,14 +1445,32 @@ void view_pointer_move(shell_state_t *st, int rel_x, int rel_y)
 {
 	st->hover_x = rel_x;
 	st->hover_y = rel_y;
+	bool changed = false;
+
 	if (st->active_view == VIEW_QUICK_SETTINGS) {
 		if (st->dragging_vol) {
-			ipc_set_volume(&st->qs, slider_pct_from_x(rel_x, 0));
+			int np = slider_pct_from_x(rel_x, 0);
+			if (np != st->qs.vol_pct || st->qs.vol_muted) {
+				ipc_set_volume(&st->qs, np);
+				changed = true;
+			}
 		} else if (st->dragging_bright) {
-			ipc_set_brightness(&st->qs, &st->wm, slider_pct_from_x(rel_x, 5));
+			int np = slider_pct_from_x(rel_x, 5);
+			if (np != st->qs.bright_pct) {
+				ipc_set_brightness(&st->qs, &st->wm, np);
+				changed = true;
+			}
 		}
 	}
-	st->want_redraw = true;
+
+	int new_hid = view_compute_hover_id(st, rel_x, rel_y);
+	if (new_hid != st->hover_id) {
+		st->hover_id = new_hid;
+		changed = true;
+	}
+
+	if (changed)
+		st->want_redraw = true;
 }
 
 void view_pointer_button(shell_state_t *st, int rel_x, int rel_y,
@@ -1050,6 +1478,8 @@ void view_pointer_button(shell_state_t *st, int rel_x, int rel_y,
 {
 	st->hover_x = rel_x;
 	st->hover_y = rel_y;
+	st->hover_id = view_compute_hover_id(st, rel_x, rel_y);
+
 	if (st->active_view == VIEW_QUICK_SETTINGS) {
 		click_quick_settings(st, rel_x, rel_y, button, pressed);
 		return;
@@ -1059,6 +1489,7 @@ void view_pointer_button(shell_state_t *st, int rel_x, int rel_y,
 	case VIEW_APP_MENU:    click_app_menu(st, rel_x, rel_y, button); break;
 	case VIEW_WINDOW_MENU: click_window_menu(st, rel_x, rel_y, button); break;
 	case VIEW_CALENDAR:    click_calendar(st, rel_x, rel_y, button); break;
+	case VIEW_WALLPAPER:   click_wallpaper_menu(st, rel_x, rel_y, button); break;
 	default: break;
 	}
 }
@@ -1068,10 +1499,18 @@ void view_pointer_scroll(shell_state_t *st, int delta_steps)
 	if (delta_steps == 0) return;
 	if (st->active_view == VIEW_APP_MENU) {
 		int max_rows = (st->filtered_count + 1) / 2;
+		int prev = st->app_scroll;
 		st->app_scroll += delta_steps;
 		if (st->app_scroll > max_rows - 4) st->app_scroll = max_rows - 4;
 		if (st->app_scroll < 0) st->app_scroll = 0;
-		st->want_redraw = true;
+		if (st->app_scroll != prev) st->want_redraw = true;
+	} else if (st->active_view == VIEW_WALLPAPER) {
+		int max_rows = (st->wall_filtered_count + 1) / 2;
+		int prev = st->wall_scroll;
+		st->wall_scroll += delta_steps;
+		if (st->wall_scroll > max_rows - 3) st->wall_scroll = max_rows - 3;
+		if (st->wall_scroll < 0) st->wall_scroll = 0;
+		if (st->wall_scroll != prev) st->want_redraw = true;
 	} else if (st->active_view == VIEW_CALENDAR) {
 		if (delta_steps > 0) cal_next_month(st);
 		else cal_prev_month(st);
@@ -1089,6 +1528,10 @@ void view_key_event(shell_state_t *st, uint32_t keysym, const char *utf8)
 		if (keysym == XKB_KEY_Return || keysym == XKB_KEY_KP_Enter) {
 			if (st->filtered_count > 0 && st->app_selected < st->filtered_count) {
 				const desktop_app_t *app = &st->apps.items[st->filtered[st->app_selected]];
+				if (strcmp(app->id, "curve-wallpaper") == 0) {
+					st->want_open_view = VIEW_WALLPAPER;
+					return;
+				}
 				ipc_spawn_cmd(app->exec_cmd);
 				st->want_dismiss = true;
 			}
@@ -1097,7 +1540,6 @@ void view_key_event(shell_state_t *st, uint32_t keysym, const char *utf8)
 		if (keysym == XKB_KEY_BackSpace) {
 			size_t n = strlen(st->search);
 			if (n > 0) {
-				/* Strip one UTF-8 character */
 				while (n > 0 && ((unsigned char)st->search[n - 1] & 0xC0) == 0x80) n--;
 				if (n > 0) n--;
 				st->search[n] = '\0';
@@ -1135,6 +1577,53 @@ void view_key_event(shell_state_t *st, uint32_t keysym, const char *utf8)
 		return;
 	}
 
+	if (st->active_view == VIEW_WALLPAPER) {
+		if (keysym == XKB_KEY_Return || keysym == XKB_KEY_KP_Enter) {
+			if (st->wall_filtered_count > 0 && st->wall_selected < st->wall_filtered_count) {
+				apply_selected_wallpaper(st, st->wall_selected);
+			}
+			return;
+		}
+		if (keysym == XKB_KEY_BackSpace) {
+			size_t n = strlen(st->wall_search);
+			if (n > 0) {
+				while (n > 0 && ((unsigned char)st->wall_search[n - 1] & 0xC0) == 0x80) n--;
+				if (n > 0) n--;
+				st->wall_search[n] = '\0';
+				st->wall_selected = 0;
+				st->wall_scroll = 0;
+				refilter_wallpapers(st);
+				st->want_redraw = true;
+			}
+			return;
+		}
+		if (keysym == XKB_KEY_Right && st->wall_selected + 1 < st->wall_filtered_count) {
+			st->wall_selected++;
+		} else if (keysym == XKB_KEY_Left && st->wall_selected > 0) {
+			st->wall_selected--;
+		} else if (keysym == XKB_KEY_Down && st->wall_selected + 2 < st->wall_filtered_count) {
+			st->wall_selected += 2;
+		} else if (keysym == XKB_KEY_Up && st->wall_selected >= 2) {
+			st->wall_selected -= 2;
+		} else if (utf8 && (unsigned char)utf8[0] >= 0x20 && utf8[0] != 0x7F) {
+			size_t cur = strlen(st->wall_search);
+			size_t add = strlen(utf8);
+			if (cur + add < sizeof(st->wall_search) - 1) {
+				memcpy(st->wall_search + cur, utf8, add + 1);
+				st->wall_selected = 0;
+				st->wall_scroll = 0;
+				refilter_wallpapers(st);
+			}
+		} else {
+			return;
+		}
+		int row = st->wall_selected / 2;
+		if (row < st->wall_scroll) st->wall_scroll = row;
+		if (row >= st->wall_scroll + 3) st->wall_scroll = row - 2;
+		st->want_redraw = true;
+		return;
+	}
+
 	if (st->active_view == VIEW_WINDOW_MENU) {
 		if (keysym == XKB_KEY_Down) {
 			st->win_selected = (st->win_selected + 1) % 5;
@@ -1158,7 +1647,7 @@ void view_key_event(shell_state_t *st, uint32_t keysym, const char *utf8)
 	}
 }
 
-/* ---------- 5. Bottom-Right Radial Hot-Corner Dock ---------- */
+/* ---------- 6. Bottom-Right Radial Hot-Corner Dock ---------- */
 
 /* Compute orb center (ox, oy) for visible slot s (0..3) in buffer of size (bw, bh).
  * Mathematical Q2 spans 92..178 degrees (90=up, 180=left); in screen coords:
@@ -1189,19 +1678,25 @@ void dock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f)
 	ui_clear(s, 0x00000000u);
 
 	if (!st->dock_expanded) {
-		/* Collapsed state: ONLY an 18x18px 2px #EA8383 quarter-arc cue in bottom-right */
-		ui_stroke_arc_q2(s, cx, cy, 16.0f, 2.2f, t->accent, false);
+		/* Collapsed state (Item 10): complete ~20px diameter mini-hub circle
+		 * with centered #EA8383 coral dot, tucked near bottom-right corner
+		 * with 5px margin so the entire circle + dot are cleanly visible! */
+		float mcx = cx - 15.0f;
+		float mcy = cy - 15.0f;
+		ui_fill_circle(s, mcx, mcy, 10.0f, t->bg_surface);
+		ui_stroke_circle(s, mcx, mcy, 9.5f, 1.2f, t->border);
+		ui_fill_circle(s, mcx, mcy, 3.4f, t->accent);
 		return;
 	}
 
 	/* Expanded state: 152x152px translucent Q2 quarter-circle fan */
 	ui_fill_sector_q2(s, cx, cy, 152.0f, t->bg_shell);
-	ui_stroke_arc_q2(s, cx, cy, 151.5f, 1.2f, t->border, false);
+	ui_stroke_arc_q2(s, cx, cy, 151.4f, 1.2f, t->border, false);
 
 	/* Dashed orbital guide ring at r=104px */
 	ui_stroke_arc_q2(s, cx, cy, 104.0f, 1.4f, t->accent_border, true);
 
-	/* 44x44px inner quarter-hub with 6px coral dot */
+	/* 44x44px inner quarter-hub with coral dot */
 	ui_fill_sector_q2(s, cx, cy, 44.0f, t->bg_surface);
 	ui_stroke_arc_q2(s, cx, cy, 43.5f, 1.0f, t->border, false);
 	ui_fill_circle(s, cx - 16.0f, cy - 16.0f, 4.0f, t->accent);
@@ -1243,8 +1738,8 @@ void dock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f)
 		int lw = ui_measure_text(f->sans_sm, lbl);
 		int pw = lw + 16;
 		int ph = 22;
-		int px = 6;
-		int py = 6;
+		int px = 4;
+		int py = 4;
 		ui_fill_round_rect(s, (float)px, (float)py, (float)pw, (float)ph, 7.0f, t->bg_popover);
 		ui_stroke_round_rect(s, (float)px, (float)py, (float)pw, (float)ph, 7.0f, 1.0f, t->accent_border);
 		ui_draw_text(s, f->sans_sm, px + 8, py + 15, t->text_primary, lbl);
@@ -1261,7 +1756,11 @@ void dock_pointer_move(shell_state_t *st, int x, int y, int buf_w, int buf_h)
 	float dist = sqrtf(dx * dx + dy * dy);
 
 	if (!st->dock_expanded) {
-		if (dist <= 76.0f) {
+		float mcx = (float)buf_w - 15.0f;
+		float mcy = (float)buf_h - 15.0f;
+		float mdx = (float)x - mcx;
+		float mdy = (float)y - mcy;
+		if (mdx * mdx + mdy * mdy <= 13.0f * 13.0f || (dx <= 26.0f && dy <= 26.0f)) {
 			st->dock_expanded = true;
 			ipc_wm_get_status(&st->wm);
 			st->want_dock_redraw = true;
@@ -1269,7 +1768,7 @@ void dock_pointer_move(shell_state_t *st, int x, int y, int buf_w, int buf_h)
 		return;
 	}
 
-	if (dist > 162.0f) {
+	if (dist > 158.0f) {
 		st->dock_expanded = false;
 		st->dock_hover_idx = -1;
 		st->want_dock_redraw = true;
@@ -1315,8 +1814,8 @@ void dock_pointer_button(shell_state_t *st, int x, int y, int buf_w, int buf_h,
 		if (odx * odx + ody * ody <= 19.0f * 19.0f) {
 			int idx = dock_item_for_slot(st, slot);
 			const dock_item_t *it = &DOCK_ITEMS[idx];
-			if (it->open_quick_settings) {
-				st->want_open_view = VIEW_QUICK_SETTINGS;
+			if (it->open_view != VIEW_NONE) {
+				st->want_open_view = it->open_view;
 			} else if (button == BTN_CODE_LEFT && ipc_wm_app_is_running(&st->wm, it->id)) {
 				char cmd[96];
 				snprintf(cmd, sizeof(cmd), "focus app %s", it->id);

@@ -4,7 +4,7 @@
 .Os Curve Linux
 .Sh NAME
 .Nm curve-shell
-.Nd lightweight desktop shell popovers and radial corner dock for Curve Linux
+.Nd lightweight desktop shell popovers, wallpaper picker, and radial corner dock for Curve Linux
 .Sh SYNOPSIS
 .Nm
 .Op Fl -daemon
@@ -12,6 +12,7 @@
 .Op Fl -window-menu
 .Op Fl -calendar
 .Op Fl -quick-settings
+.Op Fl -wallpaper
 .Op Fl -dock
 .Op Fl -toggle Ar view
 .Op Fl -hide
@@ -26,28 +27,28 @@ is a lightweight, zero-toolkit 0BSD C desktop shell companion for
 .Xr curvewm 1
 and
 .Xr curvewm-x11 1 .
-It renders anti-aliased popovers and an auto-hidden bottom-right radial
-hot-corner dock directly with
+It renders crisp, zero-shadow anti-aliased popovers and an auto-hidden
+bottom-right radial hot-corner dock directly with
 .Sy pixman-1
 and
 .Sy fcft
 using the Curve Linux Matte Dark and Daylight Paper palettes and
 Pebble 1.1.0 icon glyphs on both Wayland
-.Pq wlr-layer-shell-v1
+.Pq wlr-layer-shell-v1 with triple-buffered wl_shm rings
 and X11
-.Pq XCB .
+.Pq XCB with XShape clipping, XRandR multi-monitor positioning, and _XROOTPMAP_ID wallpaper blending .
 .Sh OPTIONS
 .Bl -tag -width "--render-proof dir"
 .It Fl -daemon
 Start the resident daemon listening on
 .Pa $XDG_RUNTIME_DIR/curve-shell.sock
-and keep the bottom-right radial hot-corner dock active.
+and keep the bottom-right radial hot-corner dock active on the focused monitor.
 Subsequent CLI invocations toggle popovers instantaneously via the socket.
 .It Fl -app-menu
 Toggle or display the 340px App Menu popover with live keyboard search,
 a 2-column grid of
 .Pa .desktop
-application cards, kernel release footer, and All Commands button.
+application cards, kernel release footer, and Wallpaper and All Commands buttons.
 .It Fl -window-menu
 Toggle or display the 184px Window Actions dropdown querying
 .Xr curvewm-ctl 1
@@ -60,15 +61,24 @@ Toggle or display the 300px Control Center featuring the user session power
 pill
 .Pq via Xr curve-logout 1 ,
 2x3 Quick Toggle tiles
-.Pq Wi-Fi, Bluetooth, Firewall, Quiet/DND, Auto-Tile, Theme ,
-and interactive Volume and Brightness sliders
-.Pq via Xr curve-hotkey 1
-with wallpaper scrim fallback.
+.Pq Wi-Fi, Bluetooth, Firewall, Quiet/DND, Auto-Tile, and unified Theme via curve-theme toggle ,
+a Wallpaper Picker launcher card, and interactive Volume and monitor Brightness
+sliders
+.Pq via Xr curve-hotkey 1 .
+.It Fl -wallpaper
+Toggle or display the 356px Wallpaper Picker popover recursively scanning
+.Pa ~/Pictures/Wallpaper ,
+.Pa ~/Pictures/Wallpapers ,
+and
+.Pa /usr/share/backgrounds/curve
+with live search filtering, image thumbnails, and immediate live wallpaper
+switching via
+.Xr curvewm-ctl 1 .
 .It Fl -dock
 Run only the bottom-right Quadrant-2 radial hot-corner dock.
 .It Fl -toggle Ar view
 Toggle a named view
-.Pq Cm app-menu , Cm window-menu , Cm calendar , No or Cm quick-settings .
+.Pq Cm app-menu , Cm window-menu , Cm calendar , Cm quick-settings , No or Cm wallpaper .
 .It Fl -hide
 Dismiss any open popover in the active daemon.
 .It Fl -quit

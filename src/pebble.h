@@ -23,6 +23,8 @@
 #define PB_WIN_FLOATING       0xE034
 #define PB_LAYOUT_GRID        0xE038
 #define PB_LAYOUT_MASTER      0xE03A
+#define PB_DISPLAY_SINGLE     0xE03D
+#define PB_DISPLAY_DUAL       0xE03E
 
 #define PB_VOLUME_MUTE        0xE040
 #define PB_VOLUME_LOW         0xE041
@@ -56,9 +58,13 @@
 #define PB_CLOCK              0xE0C4
 #define PB_CALENDAR           0xE0C7
 #define PB_FOLDER             0xE0E0
+#define PB_SCREENSHOT         0xE0ED
+#define PB_COLOR_PICKER       0xE0EF
 
 #define PB_CHEVRON_LEFT       0xE102
 #define PB_CHEVRON_RIGHT      0xE103
+#define PB_CHECK              0xE10D
+#define PB_REFRESH            0xE114
 #define PB_SHIELD             0xE11B
 
 #define PB_APP_TERMINAL       0xE130
@@ -66,6 +72,7 @@
 #define PB_APP_FILES          0xE132
 #define PB_APP_CODE           0xE133
 #define PB_APP_TEXT           0xE134
+#define PB_APP_IMAGE          0xE138
 #define PB_CURVE_LINUX        0xE15A
 
 #endif /* CURVE_SHELL_PEBBLE_H */
