@@ -174,7 +174,22 @@ void shell_handle_ipc_command(shell_state_t *st, const char *raw_cmd,
 	}
 	if (strcmp(cmd, "hide") == 0) {
 		st->want_dismiss = true;
+		if (st->dock_expanded)
+			dock_collapse(st, false);
 		snprintf(reply, cap, "OK\n");
+		return;
+	}
+	if (strcmp(cmd, "collapse-dock") == 0) {
+		dock_collapse(st, false);
+		snprintf(reply, cap, "OK collapsed\n");
+		return;
+	}
+	if (strcmp(cmd, "expand-dock") == 0) {
+		st->dock_expanded = true;
+		st->dock_rearm_leave = false;
+		ipc_wm_get_status(&st->wm);
+		st->want_dock_redraw = true;
+		snprintf(reply, cap, "OK expanded\n");
 		return;
 	}
 	if (strcmp(cmd, "quit") == 0) {
@@ -521,7 +536,7 @@ static void render_app_menu(const shell_state_t *st, ui_surface_t *s,
 	ui_stroke_round_rect(s, (float)sx, (float)sy, (float)sw, (float)sh, 8.0f, 1.0f,
 	                     st->search[0] ? t->accent_border : t->border);
 	ui_draw_glyph_centered(s, f->icon, (float)(sx + 17), (float)(sy + sh / 2),
-	                       st->search[0] ? t->accent : t->text_muted, PB_SEARCH);
+	                       t->text_muted, PB_SEARCH);
 
 	int text_y = sy + sh / 2 + (f->sans->ascent - f->sans->descent) / 2;
 	if (st->search[0]) {
@@ -598,7 +613,7 @@ static void render_app_menu(const shell_state_t *st, ui_surface_t *s,
 	ui_stroke_round_rect(s, (float)wall_x, (float)by, (float)wall_w, (float)bh, 7.0f, 1.0f,
 	                     wall_hov ? t->accent : t->border);
 	ui_draw_glyph_centered(s, f->icon, (float)(wall_x + 14), (float)(by + bh / 2),
-	                       wall_hov ? t->on_accent : t->accent, PB_APP_IMAGE);
+	                       wall_hov ? t->on_accent : t->text_primary, PB_APP_IMAGE);
 	ui_draw_text(s, f->sans_sm, wall_x + 25, by + 17,
 	             wall_hov ? t->on_accent : t->text_primary, "Wallpaper");
 
@@ -971,13 +986,14 @@ static void draw_slider_row(const shell_state_t *st, ui_surface_t *s, const ui_f
 	ui_draw_text(s, f->mono, ox + QS_MENU_W - 14 - pw, ry + 11,
 	             muted ? t->text_muted : t->text_primary, pbuf);
 
-	/* Icon button */
+	/* Icon button: 4-Color Semantic Rule -> Active = WHITE (text_primary), Muted = GREY (text_muted) */
+	(void)icon_accent;
 	int ix = ox + 12, iy = ry + 18;
 	bool ihov = (st->hover_id == icon_hover_id);
 	ui_fill_circle(s, (float)(ix + 12), (float)(iy + 12), 12.0f,
 	               ihov ? t->bg_surface_hover : t->bg_surface);
 	ui_draw_glyph_centered(s, f->icon, (float)(ix + 12), (float)(iy + 12),
-	                       icon_accent ? t->accent : t->text_primary, icon_cp);
+	                       muted ? t->text_muted : t->text_primary, icon_cp);
 
 	/* Track */
 	int tx = ox + SLIDER_X;
@@ -1084,14 +1100,19 @@ static void render_quick_settings(const shell_state_t *st, ui_surface_t *s,
 		uint32_t bg = tiles[i].active ? (hov ? t->accent_hover : t->accent) :
 		              (hov ? t->bg_surface_hover : t->bg_surface);
 		uint32_t bd = tiles[i].active ? t->accent : t->border;
+		/* 4-Color Semantic Rule:
+		 *   - Active solid-pink tile: foreground icon & text = BLACK/on_accent
+		 *   - Inactive/off tile: icon = GREY (text_secondary), title = WHITE, sub = GREY
+		 */
+		uint32_t ic_fg = tiles[i].active ? t->on_accent : t->text_secondary;
 		uint32_t fg1 = tiles[i].active ? t->on_accent : t->text_primary;
-		uint32_t fg2 = tiles[i].active ? t->on_accent : t->text_secondary;
+		uint32_t fg2 = tiles[i].active ? t->on_accent : t->text_muted;
 
 		ui_fill_round_rect(s, (float)tx, (float)ty, (float)tw, (float)th, 10.0f, bg);
 		ui_stroke_round_rect(s, (float)tx, (float)ty, (float)tw, (float)th, 10.0f, 1.0f, bd);
 
 		ui_draw_glyph_centered(s, f->icon_lg, (float)(tx + 22), (float)(ty + th / 2),
-		                       fg1, tiles[i].glyph);
+		                       ic_fg, tiles[i].glyph);
 		ui_draw_text_ellipsize(s, f->sans_bold, tx + 40, ty + 23, tw - 46, fg1, tiles[i].title);
 		ui_draw_text_ellipsize(s, f->sans_sm,   tx + 40, ty + 39, tw - 46, fg2, tiles[i].sub);
 	}
@@ -1105,7 +1126,7 @@ static void render_quick_settings(const shell_state_t *st, ui_surface_t *s,
 		ui_stroke_round_rect(s, (float)wx, (float)wy, (float)ww, (float)wh, 9.0f, 1.0f,
 		                     whov ? t->accent_border : t->border);
 		ui_draw_glyph_centered(s, f->icon, (float)(wx + 18), (float)(wy + wh / 2),
-		                       t->accent, PB_APP_IMAGE);
+		                       whov ? t->text_primary : t->text_secondary, PB_APP_IMAGE);
 		int wty = wy + wh / 2 + (f->sans_bold->ascent - f->sans_bold->descent) / 2;
 		ui_draw_text(s, f->sans_bold, wx + 34, wty, t->text_primary, "Wallpaper");
 
@@ -1281,7 +1302,7 @@ static void render_wallpaper_menu(shell_state_t *st, ui_surface_t *s,
 	ui_stroke_round_rect(s, (float)sx, (float)sy, (float)sw, (float)sh, 8.0f, 1.0f,
 	                     st->wall_search[0] ? t->accent_border : t->border);
 	ui_draw_glyph_centered(s, f->icon, (float)(sx + 17), (float)(sy + sh / 2),
-	                       st->wall_search[0] ? t->accent : t->text_muted, PB_SEARCH);
+	                       t->text_muted, PB_SEARCH);
 
 	int text_y = sy + sh / 2 + (f->sans->ascent - f->sans->descent) / 2;
 	if (st->wall_search[0]) {
@@ -1299,7 +1320,7 @@ static void render_wallpaper_menu(shell_state_t *st, ui_surface_t *s,
 	ui_stroke_round_rect(s, (float)rbtn_x, (float)rbtn_y, (float)rbtn_w, (float)rbtn_h, 8.0f, 1.0f,
 	                     rhov ? t->accent_border : t->border);
 	ui_draw_glyph_centered(s, f->icon, (float)(rbtn_x + rbtn_w / 2), (float)(rbtn_y + rbtn_h / 2),
-	                       rhov ? t->accent : t->text_primary, PB_REFRESH);
+	                       t->text_primary, PB_REFRESH);
 
 	/* 2x3 scrollable thumbnail card grid */
 	int gx = ox + 12, gy = oy + 56;
@@ -1309,7 +1330,7 @@ static void render_wallpaper_menu(shell_state_t *st, ui_surface_t *s,
 
 	if (st->wall_filtered_count == 0) {
 		ui_draw_glyph_centered(s, f->icon_lg, (float)(ox + WALL_MENU_W / 2), (float)(gy + 110),
-		                       t->accent, PB_APP_IMAGE);
+		                       t->text_muted, PB_APP_IMAGE);
 		const char *msg = st->wallpapers.count == 0
 			? "No wallpapers found yet"
 			: "No matching wallpapers";
@@ -1383,7 +1404,7 @@ static void render_wallpaper_menu(shell_state_t *st, ui_surface_t *s,
 	ui_fill_rect(s, ox + 12, fy, WALL_MENU_W - 24, 1, t->border);
 
 	ui_draw_glyph_centered(s, f->icon, (float)(ox + 21), (float)(fy + 18),
-	                       t->accent, PB_FOLDER);
+	                       t->text_secondary, PB_FOLDER);
 	if (st->wallpapers.user_count == 0) {
 		ui_draw_text_ellipsize(s, f->sans_sm, ox + 33, fy + 22, WALL_MENU_W - 96,
 		                       t->text_secondary, "Add pictures in ~/Pictures/Wallpapers/");
@@ -1713,7 +1734,11 @@ void dock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f)
 		bool running = focused || ipc_wm_app_is_running(&st->wm, it->id);
 
 		uint32_t bg = hovered ? t->accent : t->bg_surface;
-		uint32_t fg = hovered ? t->on_accent : (focused ? t->accent : t->text_primary);
+		/* 4-Color Semantic Rule:
+		 *   - Hovered orb on solid pink: BLACK/on_accent (#181416 in Dark, #FFFFFF in Light)
+		 *   - Normal/focused orb on surface: WHITE (text_primary), NEVER pink for app icon!
+		 */
+		uint32_t fg = hovered ? t->on_accent : t->text_primary;
 		uint32_t ring = focused ? t->accent : (hovered ? t->accent : t->border);
 
 		ui_fill_circle(s, ox, oy, 17.0f, bg);
@@ -1746,6 +1771,35 @@ void dock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f)
 	}
 }
 
+bool dock_hit_orb(const shell_state_t *st, int x, int y, int buf_w, int buf_h, int *out_slot)
+{
+	(void)st;
+	for (int slot = 0; slot < 4; slot++) {
+		float ox, oy;
+		dock_orb_pos(slot, buf_w, buf_h, &ox, &oy);
+		float odx = (float)x - ox;
+		float ody = (float)y - oy;
+		if (odx * odx + ody * ody <= 19.0f * 19.0f) {
+			if (out_slot) *out_slot = slot;
+			return true;
+		}
+	}
+	if (out_slot) *out_slot = -1;
+	return false;
+}
+
+void dock_collapse(shell_state_t *st, bool require_leave_rearm)
+{
+	if (!st) return;
+	if (require_leave_rearm)
+		st->dock_rearm_leave = true;
+	if (st->dock_expanded || st->dock_hover_idx != -1) {
+		st->dock_expanded = false;
+		st->dock_hover_idx = -1;
+		st->want_dock_redraw = true;
+	}
+}
+
 void dock_pointer_move(shell_state_t *st, int x, int y, int buf_w, int buf_h)
 {
 	st->dock_ptr_x = x;
@@ -1755,12 +1809,18 @@ void dock_pointer_move(shell_state_t *st, int x, int y, int buf_w, int buf_h)
 	float dy = (float)buf_h - (float)y;
 	float dist = sqrtf(dx * dx + dy * dy);
 
+	if (dx < 0.0f || dy < 0.0f || dist > 28.0f) {
+		st->dock_rearm_leave = false;
+	}
+
 	if (!st->dock_expanded) {
+		if (st->dock_rearm_leave)
+			return;
 		float mcx = (float)buf_w - 15.0f;
 		float mcy = (float)buf_h - 15.0f;
 		float mdx = (float)x - mcx;
 		float mdy = (float)y - mcy;
-		if (mdx * mdx + mdy * mdy <= 13.0f * 13.0f || (dx <= 26.0f && dy <= 26.0f)) {
+		if (mdx * mdx + mdy * mdy <= 13.0f * 13.0f || (dx >= 0.0f && dy >= 0.0f && dx <= 26.0f && dy <= 26.0f)) {
 			st->dock_expanded = true;
 			ipc_wm_get_status(&st->wm);
 			st->want_dock_redraw = true;
@@ -1768,23 +1828,15 @@ void dock_pointer_move(shell_state_t *st, int x, int y, int buf_w, int buf_h)
 		return;
 	}
 
-	if (dist > 158.0f) {
-		st->dock_expanded = false;
-		st->dock_hover_idx = -1;
-		st->want_dock_redraw = true;
+	if (dx < 0.0f || dy < 0.0f || dist > 168.0f) {
+		dock_collapse(st, false);
 		return;
 	}
 
+	int slot = -1;
 	int new_hover = -1;
-	for (int slot = 0; slot < 4; slot++) {
-		float ox, oy;
-		dock_orb_pos(slot, buf_w, buf_h, &ox, &oy);
-		float odx = (float)x - ox;
-		float ody = (float)y - oy;
-		if (odx * odx + ody * ody <= 19.0f * 19.0f) {
-			new_hover = dock_item_for_slot(st, slot);
-			break;
-		}
+	if (dock_hit_orb(st, x, y, buf_w, buf_h, &slot) && slot >= 0) {
+		new_hover = dock_item_for_slot(st, slot);
 	}
 	if (new_hover != st->dock_hover_idx) {
 		st->dock_hover_idx = new_hover;
@@ -1794,42 +1846,55 @@ void dock_pointer_move(shell_state_t *st, int x, int y, int buf_w, int buf_h)
 
 void dock_pointer_leave(shell_state_t *st)
 {
-	if (st->dock_expanded || st->dock_hover_idx != -1) {
-		st->dock_expanded = false;
-		st->dock_hover_idx = -1;
-		st->want_dock_redraw = true;
-	}
+	if (!st) return;
+	st->dock_rearm_leave = false;
+	dock_collapse(st, false);
 }
 
 void dock_pointer_button(shell_state_t *st, int x, int y, int buf_w, int buf_h,
                          uint32_t button, bool pressed)
 {
-	if (!pressed || !st->dock_expanded) return;
+	if (!pressed || !st) return;
 
-	for (int slot = 0; slot < 4; slot++) {
-		float ox, oy;
-		dock_orb_pos(slot, buf_w, buf_h, &ox, &oy);
-		float odx = (float)x - ox;
-		float ody = (float)y - oy;
-		if (odx * odx + ody * ody <= 19.0f * 19.0f) {
-			int idx = dock_item_for_slot(st, slot);
-			const dock_item_t *it = &DOCK_ITEMS[idx];
-			if (it->open_view != VIEW_NONE) {
-				st->want_open_view = it->open_view;
-			} else if (button == BTN_CODE_LEFT && ipc_wm_app_is_running(&st->wm, it->id)) {
-				char cmd[96];
-				snprintf(cmd, sizeof(cmd), "focus app %s", it->id);
-				if (!ipc_wm_send_cmd(cmd, NULL, 0) && it->cmd)
-					ipc_spawn_cmd(it->cmd);
-			} else if (it->cmd) {
-				ipc_spawn_cmd(it->cmd);
-			}
-			st->dock_expanded = false;
-			st->dock_hover_idx = -1;
+	if (!st->dock_expanded) {
+		/* Clicking the collapsed 20px mini-circle explicitly expands the dock */
+		float mcx = (float)buf_w - 15.0f;
+		float mcy = (float)buf_h - 15.0f;
+		float mdx = (float)x - mcx;
+		float mdy = (float)y - mcy;
+		if (button == BTN_CODE_LEFT && mdx * mdx + mdy * mdy <= 14.0f * 14.0f) {
+			st->dock_rearm_leave = false;
+			st->dock_expanded = true;
+			ipc_wm_get_status(&st->wm);
 			st->want_dock_redraw = true;
-			return;
 		}
+		return;
 	}
+
+	int slot = -1;
+	if (dock_hit_orb(st, x, y, buf_w, buf_h, &slot) && slot >= 0) {
+		int idx = dock_item_for_slot(st, slot);
+		const dock_item_t *it = &DOCK_ITEMS[idx];
+		if (it->open_view != VIEW_NONE) {
+			st->want_open_view = it->open_view;
+		} else if (button == BTN_CODE_LEFT && ipc_wm_app_is_running(&st->wm, it->id)) {
+			char cmd[96];
+			snprintf(cmd, sizeof(cmd), "focus app %s", it->id);
+			if (!ipc_wm_send_cmd(cmd, NULL, 0) && it->cmd)
+				ipc_spawn_cmd(it->cmd);
+		} else if (it->cmd) {
+			ipc_spawn_cmd(it->cmd);
+		}
+		dock_collapse(st, false);
+		return;
+	}
+
+	/* Clicking ANYWHERE except the circular app icon orbs (inner hub, empty fan background,
+	 * arc ring, tooltip, or outside) immediately collapses the dock! */
+	float dx = (float)buf_w - (float)x;
+	float dy = (float)buf_h - (float)y;
+	bool near_corner = (dx >= 0.0f && dy >= 0.0f && (dx * dx + dy * dy) <= 28.0f * 28.0f);
+	dock_collapse(st, near_corner);
 }
 
 void dock_pointer_scroll(shell_state_t *st, int delta_steps)

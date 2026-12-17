@@ -16,6 +16,8 @@
 .Op Fl -dock
 .Op Fl -toggle Ar view
 .Op Fl -hide
+.Op Fl -collapse-dock
+.Op Fl -expand-dock
 .Op Fl -quit
 .Op Fl -theme Cm dark | light
 .Op Fl -render-proof Ar dir
@@ -80,7 +82,11 @@ Run only the bottom-right Quadrant-2 radial hot-corner dock.
 Toggle a named view
 .Pq Cm app-menu , Cm window-menu , Cm calendar , Cm quick-settings , No or Cm wallpaper .
 .It Fl -hide
-Dismiss any open popover in the active daemon.
+Dismiss any open popover and collapse the radial dock in the active daemon.
+.It Fl -collapse-dock
+Collapse the bottom-right radial dock to its 20px mini-hub circle in the active daemon.
+.It Fl -expand-dock
+Expand the bottom-right radial dock in the active daemon.
 .It Fl -quit
 Shut down the active daemon cleanly.
 .It Fl -theme Cm dark | light

@@ -201,6 +201,9 @@ static void test_ipc_commands_debounce_and_theme(void)
 	assert(quit == true);
 
 	const curve_theme_t *dark = curve_theme_get(false);
+	assert(dark->text_primary == 0xFFF5ECEEu);
+	assert(dark->text_secondary == 0xFF9E8E93u);
+	assert(dark->text_muted == 0xFF6E5E63u);
 	assert(dark->accent == 0xFFEA8383u);
 	assert(dark->on_accent == 0xFF181416u);
 	assert(dark->bg_surface == 0xFF211B1Eu);
@@ -208,6 +211,11 @@ static void test_ipc_commands_debounce_and_theme(void)
 	assert(dark->shadow == 0x00000000u);
 
 	const curve_theme_t *light = curve_theme_get(true);
+	assert(light->text_primary == 0xFF181416u);
+	assert(light->text_secondary == 0xFF5E5055u);
+	assert(light->text_muted == 0xFF8C7D82u);
+	assert(light->accent == 0xFFC85656u);
+	assert(light->on_accent == 0xFFFFFFFFu);
 	assert(light->border == 0xFFD9CDD1u);
 	assert(light->shadow == 0x00000000u);
 
@@ -368,6 +376,75 @@ static void test_recursive_wallpaper_scanner_and_thumbs(void)
 	printf("PASS: test_recursive_wallpaper_scanner_and_thumbs\n");
 }
 
+static void test_dock_click_outside_orbs_collapses(void)
+{
+	shell_state_t st;
+	shell_state_init(&st);
+
+	/* 1. Hover into bottom-right corner -> expands dock */
+	assert(st.dock_expanded == false);
+	dock_pointer_move(&st, DOCK_COLLAPSED_SIZE - 10, DOCK_COLLAPSED_SIZE - 10,
+	                  DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE);
+	assert(st.dock_expanded == true);
+
+	/* 2. Click inner hub (150, 150 in 164x164 box, not an orb) -> collapses immediately
+	 *    AND stays collapsed during tiny pointer jitter near corner until pointer leaves >28px! */
+	dock_pointer_button(&st, DOCK_EXPANDED_SIZE - 14, DOCK_EXPANDED_SIZE - 14,
+	                    DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	assert(st.dock_expanded == false);
+	assert(st.dock_rearm_leave == true);
+
+	dock_pointer_move(&st, DOCK_COLLAPSED_SIZE - 12, DOCK_COLLAPSED_SIZE - 12,
+	                  DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE);
+	assert(st.dock_expanded == false);
+
+	/* Move >28px out of corner -> rearms hover expansion */
+	dock_pointer_move(&st, -20, -20, DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE);
+	assert(st.dock_rearm_leave == false);
+
+	/* 3. Clicking the collapsed 20px mini-circle explicitly expands dock */
+	dock_pointer_button(&st, DOCK_COLLAPSED_SIZE - 15, DOCK_COLLAPSED_SIZE - 15,
+	                    DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE, 1u, true);
+	assert(st.dock_expanded == true);
+
+	/* 4. Click empty fan background between inner hub and orbital ring (r ~ 72px at 135 deg) -> collapses! */
+	assert(!dock_hit_orb(&st, DOCK_EXPANDED_SIZE - 51, DOCK_EXPANDED_SIZE - 51,
+	                     DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, NULL));
+	dock_pointer_button(&st, DOCK_EXPANDED_SIZE - 51, DOCK_EXPANDED_SIZE - 51,
+	                    DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	assert(st.dock_expanded == false);
+
+	/* 5. IPC expand-dock / collapse-dock commands */
+	char reply[128];
+	bool quit = false;
+	shell_handle_ipc_command(&st, "expand-dock\n", reply, sizeof(reply), &quit);
+	assert(st.dock_expanded == true);
+	assert(strncmp(reply, "OK expanded", 11) == 0);
+
+	shell_handle_ipc_command(&st, "collapse-dock\n", reply, sizeof(reply), &quit);
+	assert(st.dock_expanded == false);
+	assert(strncmp(reply, "OK collapsed", 12) == 0);
+
+	/* 6. Clicking an internal-view orb (slot 4 when orbit=4 -> Wallpaper) opens view AND collapses dock */
+	st.dock_expanded = true;
+	st.dock_orbit = 4.0f; /* slot 0 = DOCK_ITEMS[4] ("wallpaper") */
+	int hit_slot = -1;
+	/* slot 0 is at angle 101 deg, r=104 -> x = 164 - 20 = 144, y = 164 - 102 = 62 */
+	assert(dock_hit_orb(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, &hit_slot));
+	assert(hit_slot == 0);
+	dock_pointer_button(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	assert(st.dock_expanded == false);
+	assert(st.want_open_view == VIEW_WALLPAPER);
+
+	/* 7. Moving pointer outside >168px radius collapses dock */
+	st.dock_expanded = true;
+	dock_pointer_move(&st, -20, -20, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE);
+	assert(st.dock_expanded == false);
+
+	shell_state_fini(&st);
+	printf("PASS: test_dock_click_outside_orbs_collapses\n");
+}
+
 int main(void)
 {
 	test_calendar_math();
@@ -377,6 +454,7 @@ int main(void)
 	test_hover_motion_dirty_tracking();
 	test_zero_shadow_and_collapsed_minihub_dock();
 	test_recursive_wallpaper_scanner_and_thumbs();
-	printf("ALL CURVE-SHELL 0.2.0 UNIT TESTS PASSED\n");
+	test_dock_click_outside_orbs_collapses();
+	printf("ALL CURVE-SHELL 0.2.1 UNIT TESTS PASSED\n");
 	return 0;
 }

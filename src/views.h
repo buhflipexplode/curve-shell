@@ -83,6 +83,7 @@ typedef struct shell_state {
 
 	/* Radial Corner Dock state */
 	bool dock_expanded;
+	bool dock_rearm_leave; /* wait for pointer to leave 28px corner after click-to-collapse */
 	int dock_hover_idx;  /* -1 or 0..DOCK_ITEM_COUNT-1 */
 	float dock_orbit;    /* rotational index offset, rotated by mouse wheel */
 	int dock_ptr_x;
@@ -137,6 +138,8 @@ void view_key_event(shell_state_t *st, uint32_t keysym, const char *utf8);
 #define DOCK_EXPANDED_SIZE  164
 
 void dock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *fonts);
+bool dock_hit_orb(const shell_state_t *st, int x, int y, int buf_w, int buf_h, int *out_slot);
+void dock_collapse(shell_state_t *st, bool require_leave_rearm);
 void dock_pointer_move(shell_state_t *st, int x, int y, int buf_w, int buf_h);
 void dock_pointer_leave(shell_state_t *st);
 void dock_pointer_button(shell_state_t *st, int x, int y, int buf_w, int buf_h,

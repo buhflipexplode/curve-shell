@@ -652,6 +652,8 @@ static void on_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
 		int ry = ctx->ptr_y - ctx->card_y;
 		bool inside = (rx >= 0 && rx < ctx->card_w && ry >= 0 && ry < ctx->card_h);
 		if (pressed && !inside && !ctx->st->dragging_vol && !ctx->st->dragging_bright) {
+			if (ctx->st->dock_expanded)
+				dock_collapse(ctx->st, false);
 			shell_notify_outside_dismiss(ctx->st);
 			return;
 		}

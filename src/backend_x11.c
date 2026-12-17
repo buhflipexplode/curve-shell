@@ -2,6 +2,7 @@
 #include "backend.h"
 
 #include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -40,6 +41,7 @@ typedef struct x11_ctx {
 
 	xcb_atom_t atom_xrootpmap;
 	xcb_atom_t atom_esetroot;
+	xcb_atom_t atom_net_active_win;
 
 	/* Offscreen backbuffer pixmap for atomic tear-free xcb_copy_area blits */
 	xcb_pixmap_t back_pmap;
@@ -64,6 +66,8 @@ typedef struct x11_ctx {
 	uint32_t *dock_bg_cache; /* DOCK_EXPANDED_SIZE x DOCK_EXPANDED_SIZE corner wallpaper cache */
 	int dock_bg_mon_x, dock_bg_mon_y, dock_bg_mon_w, dock_bg_mon_h;
 	bool dock_bg_valid;
+	bool was_dock_expanded;
+	uint16_t prev_dock_btn_mask;
 
 	uint64_t last_bg_poll_ms;
 	time_t last_theme_mtime;
@@ -313,16 +317,18 @@ static void x11_apply_window_shape(x11_ctx_t *ctx, xcb_window_t win,
 		}
 	}
 
-	xcb_shape_rectangles(ctx->conn, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_BOUNDING,
-	                     XCB_CLIP_ORDERING_UNSORTED, win, 0, 0, n, rects);
-
-	if (add_corner_hotzone && w >= 8 && h >= 8 && n < cap) {
-		rects[n].x = (int16_t)(w - 8);
-		rects[n].y = (int16_t)(h - 8);
-		rects[n].width = 8;
-		rects[n].height = 8;
+	/* Include 2x2 corner hotzone in BOTH BOUNDING and INPUT shapes (X11 clips
+	 * effective input to BOUNDING intersect INPUT; those 4 pixels are wallpaper-sampled
+	 * so they are visually seamless while allowing fast corner slams to (SW-1, SH-1)!). */
+	if (add_corner_hotzone && w >= 4 && h >= 4 && n < cap) {
+		rects[n].x = (int16_t)(w - 3);
+		rects[n].y = (int16_t)(h - 3);
+		rects[n].width = 3;
+		rects[n].height = 3;
 		n++;
 	}
+	xcb_shape_rectangles(ctx->conn, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_BOUNDING,
+	                     XCB_CLIP_ORDERING_UNSORTED, win, 0, 0, n, rects);
 	xcb_shape_rectangles(ctx->conn, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_INPUT,
 	                     XCB_CLIP_ORDERING_UNSORTED, win, 0, 0, n, rects);
 	free(rects);
@@ -527,6 +533,7 @@ static void x11_dock_render(x11_ctx_t *ctx)
 	dock_render(ctx->st, &surf, ctx->fonts);
 	ui_surface_fini(&surf);
 
+	uint32_t st_above = XCB_STACK_MODE_ABOVE;
 	if (geom_changed) {
 		uint32_t vals[5] = {
 			(uint32_t)dx, (uint32_t)dy,
@@ -541,6 +548,9 @@ static void x11_dock_render(x11_ctx_t *ctx)
 		ctx->prev_dock_x = dx;
 		ctx->prev_dock_y = dy;
 		ctx->prev_dock_size = sz;
+	} else {
+		xcb_configure_window(ctx->conn, ctx->dock_win,
+		                     XCB_CONFIG_WINDOW_STACK_MODE, &st_above);
 	}
 
 	if (!ctx->dock_mapped) {
@@ -575,14 +585,27 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 	}
 	case XCB_PROPERTY_NOTIFY: {
 		xcb_property_notify_event_t *e = (xcb_property_notify_event_t *)ev;
-		if (e->window == ctx->screen->root &&
-		    (e->atom == ctx->atom_xrootpmap || e->atom == ctx->atom_esetroot)) {
-			ctx->dock_bg_valid = false;
-			if (ctx->dock_mapped)
-				ctx->st->want_dock_redraw = true;
-			if (ctx->pop_mapped) {
-				ctx->prev_pop_w = 0; /* force corner re-sample */
-				ctx->st->want_redraw = true;
+		if (e->window == ctx->screen->root) {
+			if (e->atom == ctx->atom_xrootpmap || e->atom == ctx->atom_esetroot) {
+				ctx->dock_bg_valid = false;
+				if (ctx->dock_mapped)
+					ctx->st->want_dock_redraw = true;
+				if (ctx->pop_mapped) {
+					ctx->prev_pop_w = 0; /* force corner re-sample */
+					ctx->st->want_redraw = true;
+				}
+			} else if (e->atom == ctx->atom_net_active_win &&
+			           ctx->atom_net_active_win != XCB_ATOM_NONE) {
+				/* Focus click on any desktop client window collapses the dock immediately
+				 * AND keeps dock_win stacked in the overlay layer above raised client windows! */
+				if (ctx->st->dock_expanded) {
+					dock_collapse(ctx->st, false);
+				} else if (ctx->dock_mapped && ctx->dock_win) {
+					uint32_t st_above = XCB_STACK_MODE_ABOVE;
+					xcb_configure_window(ctx->conn, ctx->dock_win,
+					                     XCB_CONFIG_WINDOW_STACK_MODE, &st_above);
+					xcb_flush(ctx->conn);
+				}
 			}
 		}
 		break;
@@ -612,15 +635,16 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 		if (e->event == ctx->dock_win &&
 		    e->mode == XCB_NOTIFY_MODE_NORMAL &&
 		    e->detail != XCB_NOTIFY_DETAIL_INFERIOR) {
-			/* Verify cursor genuinely left the target dock region before collapsing
-			 * (prevents spurious LeaveNotify during 30->164 window resize!). */
-			int target_sz = ctx->st->dock_expanded ? DOCK_EXPANDED_SIZE : DOCK_COLLAPSED_SIZE;
-			int mon_x = 0, mon_y = 0, mon_w = ctx->scr_w, mon_h = ctx->scr_h;
-			x11_get_active_monitor(ctx, &mon_x, &mon_y, &mon_w, &mon_h);
-			int tx0 = mon_x + mon_w - target_sz;
-			int ty0 = mon_y + mon_h - target_sz;
-			if (e->root_x < tx0 || e->root_y < ty0 ||
-			    e->root_x >= mon_x + mon_w || e->root_y >= mon_y + mon_h) {
+			/* Check radial distance from active monitor bottom-right corner so leaving
+			 * diagonally across the curved 152px Q2 XShape arc collapses immediately,
+			 * while ignoring spurious LeaveNotify at corner during 30->164 expansion! */
+			int br_x = ctx->dock_x + ctx->dock_size;
+			int br_y = ctx->dock_y + ctx->dock_size;
+			float dx = (float)br_x - (float)e->root_x;
+			float dy = (float)br_y - (float)e->root_y;
+			float dist = sqrtf(dx * dx + dy * dy);
+			float max_r = ctx->st->dock_expanded ? 154.0f : 26.0f;
+			if (dx < 0.0f || dy < 0.0f || dist > max_r) {
 				dock_pointer_leave(ctx->st);
 			}
 		}
@@ -650,6 +674,8 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 			int ry = e->root_y - ctx->card_y;
 			bool inside = (rx >= 0 && rx < ctx->card_w && ry >= 0 && ry < ctx->card_h);
 			if (pressed && !inside && !ctx->st->dragging_vol && !ctx->st->dragging_bright) {
+				if (ctx->st->dock_expanded)
+					dock_collapse(ctx->st, false);
 				shell_notify_outside_dismiss(ctx->st);
 				break;
 			}
@@ -681,6 +707,71 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 	default:
 		break;
 	}
+}
+
+/* Lightweight 60ms pointer & button watchdog active ONLY while X11/yserver dock is expanded
+ * (zero XCB/CPU overhead when collapsed!):
+ *   1. Collapses immediately if pointer moves outside expanded dock fan radius (>168px from corner),
+ *      handling yserver shaped-window LeaveNotify gaps reliably.
+ *   2. Collapses immediately if a mouse button is pressed anywhere outside the circular app orbs. */
+static void x11_poll_expanded_dock(x11_ctx_t *ctx)
+{
+	if (!ctx->dock_mapped || (!ctx->st->dock_expanded && !ctx->st->dock_rearm_leave)) {
+		ctx->was_dock_expanded = false;
+		ctx->prev_dock_btn_mask = 0;
+		return;
+	}
+
+	xcb_query_pointer_reply_t *rep = xcb_query_pointer_reply(
+		ctx->conn, xcb_query_pointer(ctx->conn, ctx->screen->root), NULL);
+	if (!rep) return;
+
+	uint16_t btns = rep->mask & (XCB_BUTTON_MASK_1 | XCB_BUTTON_MASK_2 | XCB_BUTTON_MASK_3);
+	int br_x = ctx->dock_x + ctx->dock_size;
+	int br_y = ctx->dock_y + ctx->dock_size;
+	float dx = (float)br_x - (float)rep->root_x;
+	float dy = (float)br_y - (float)rep->root_y;
+	float dist = sqrtf(dx * dx + dy * dy);
+
+	if (!ctx->st->dock_expanded) {
+		if (dx < 0.0f || dy < 0.0f || dist > 28.0f) {
+			ctx->st->dock_rearm_leave = false;
+		}
+		ctx->was_dock_expanded = false;
+		ctx->prev_dock_btn_mask = btns;
+		free(rep);
+		return;
+	}
+
+	if (!ctx->was_dock_expanded) {
+		ctx->was_dock_expanded = true;
+		ctx->prev_dock_btn_mask = btns;
+	}
+
+	if (dx < 0.0f || dy < 0.0f || dist > 168.0f) {
+		dock_pointer_leave(ctx->st);
+		ctx->was_dock_expanded = false;
+		ctx->prev_dock_btn_mask = 0;
+		free(rep);
+		return;
+	}
+
+	int rel_x = (int)rep->root_x - ctx->dock_x;
+	int rel_y = (int)rep->root_y - ctx->dock_y;
+
+	if ((btns & (uint16_t)~ctx->prev_dock_btn_mask) != 0) {
+		if (!dock_hit_orb(ctx->st, rel_x, rel_y, ctx->dock_size, ctx->dock_size, NULL)) {
+			dock_collapse(ctx->st, dist <= 28.0f);
+			ctx->was_dock_expanded = false;
+			ctx->prev_dock_btn_mask = btns;
+			free(rep);
+			return;
+		}
+	}
+
+	dock_pointer_move(ctx->st, rel_x, rel_y, ctx->dock_size, ctx->dock_size);
+	ctx->prev_dock_btn_mask = btns;
+	free(rep);
 }
 
 static void check_bg_updates_x11(x11_ctx_t *ctx)
@@ -774,8 +865,9 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 	const xcb_query_extension_reply_t *randr_ext = xcb_get_extension_data(ctx.conn, &xcb_randr_id);
 	ctx.has_randr = (randr_ext && randr_ext->present);
 
-	ctx.atom_xrootpmap = intern_atom(ctx.conn, "_XROOTPMAP_ID");
-	ctx.atom_esetroot  = intern_atom(ctx.conn, "ESETROOT_PMAP_ID");
+	ctx.atom_xrootpmap      = intern_atom(ctx.conn, "_XROOTPMAP_ID");
+	ctx.atom_esetroot       = intern_atom(ctx.conn, "ESETROOT_PMAP_ID");
+	ctx.atom_net_active_win = intern_atom(ctx.conn, "_NET_ACTIVE_WINDOW");
 
 	/* Watch root window property changes (_XROOTPMAP_ID live wallpaper updates) */
 	{
@@ -869,7 +961,8 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 			nfds = 2;
 		}
 
-		int pr = poll(fds, nfds, 500);
+		int poll_ms = (ctx.dock_mapped && (st->dock_expanded || st->dock_rearm_leave)) ? 60 : 500;
+		int pr = poll(fds, nfds, poll_ms);
 		if (pr < 0) {
 			if (errno == EINTR) continue;
 			break;
@@ -890,6 +983,7 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 		if (nfds == 2 && (fds[1].revents & POLLIN)) {
 			accept_ipc_client_x11(&ctx);
 		}
+		x11_poll_expanded_dock(&ctx);
 		check_bg_updates_x11(&ctx);
 	}
 

@@ -16,7 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CURVE_SHELL_VERSION "0.2.0"
+#define CURVE_SHELL_VERSION "0.2.1"
 
 static void usage(FILE *out)
 {
@@ -35,6 +35,8 @@ static void usage(FILE *out)
 		"  --dock                  Run standalone bottom-right radial corner dock\n"
 		"  --toggle <view>         Toggle view (app-menu|window-menu|calendar|quick-settings|wallpaper)\n"
 		"  --hide                  Dismiss any open popover in the running daemon\n"
+		"  --collapse-dock         Collapse the radial dock in the running daemon\n"
+		"  --expand-dock           Expand the radial dock in the running daemon\n"
 		"  --quit                  Stop the running daemon\n"
 		"  --theme <dark|light>    Override color palette for standalone or proof rendering\n"
 		"  --render-proof <dir>    Render PNG visual proofs of all popovers and dock to <dir>\n"
@@ -292,7 +294,7 @@ static int run_render_proofs(const char *dir)
 			ui_fill_rect(&s, 0, 0, W, 38, 0xFF181416u);
 			ui_fill_rect(&s, 0, 37, W, 1, 0xFF32282Bu);
 			ui_draw_glyph_centered(&s, fonts.icon, 24.0f, 19.0f, 0xFFEA8383u, PB_CURVE_LINUX);
-			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.0 Visual Proof (Zero Shadow + Wallpaper Picker + New Mini-Hub Dock)");
+			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.1 Visual Proof (4-Color Semantic Icons + Click-Outside-Orbs Dock)");
 
 			st.active_view = VIEW_APP_MENU;
 			view_render_popover(&st, &s, &fonts, 12, 46);
@@ -349,6 +351,8 @@ int main(int argc, char **argv)
 	bool daemon_mode = false;
 	bool dock_only = false;
 	bool send_hide = false;
+	bool send_collapse_dock = false;
+	bool send_expand_dock = false;
 	bool send_quit = false;
 	bool theme_override = false;
 	bool theme_light = false;
@@ -369,6 +373,8 @@ int main(int argc, char **argv)
 		{ "theme",          required_argument, NULL, 10 },
 		{ "render-proof",   required_argument, NULL, 11 },
 		{ "wallpaper",      no_argument,       NULL, 12 },
+		{ "collapse-dock",  no_argument,       NULL, 13 },
+		{ "expand-dock",    no_argument,       NULL, 14 },
 		{ "version",        no_argument,       NULL, 'v' },
 		{ "help",           no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
@@ -399,6 +405,8 @@ int main(int argc, char **argv)
 			break;
 		case 11: render_proof_dir = optarg; break;
 		case 12: req_view = VIEW_WALLPAPER; break;
+		case 13: send_collapse_dock = true; break;
+		case 14: send_expand_dock = true; break;
 		case 'v':
 			printf("curve-shell %s\n", CURVE_SHELL_VERSION);
 			return 0;
@@ -414,9 +422,11 @@ int main(int argc, char **argv)
 	if (render_proof_dir)
 		return run_render_proofs(render_proof_dir);
 
-	if (send_hide || send_quit) {
+	if (send_hide || send_quit || send_collapse_dock || send_expand_dock) {
 		char reply[128];
-		const char *cmd = send_quit ? "quit" : "hide";
+		const char *cmd = send_quit ? "quit"
+			: (send_collapse_dock ? "collapse-dock"
+			: (send_expand_dock ? "expand-dock" : "hide"));
 		if (ipc_shell_send(cmd, reply, sizeof(reply)))
 			return 0;
 		return 1;
