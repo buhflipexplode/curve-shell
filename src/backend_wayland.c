@@ -67,6 +67,7 @@ typedef struct wl_ctx {
 	struct wl_shm *shm;
 	struct zwlr_layer_shell_v1 *layer_shell;
 	struct wl_seat *seat;
+	uint32_t seat_reg_name;
 	struct wl_pointer *pointer;
 	struct wl_keyboard *keyboard;
 
@@ -96,8 +97,9 @@ typedef struct wl_ctx {
 	bool dock_configured;
 	int dock_region_mode; /* 0=unset, 1=collapsed, 2=expanded */
 
-	/* Pointer focus tracking */
+	/* Pointer & keyboard focus tracking */
 	struct wl_surface *ptr_surface;
+	struct wl_surface *kb_surface;
 	int ptr_x;
 	int ptr_y;
 
@@ -251,6 +253,8 @@ static void pop_destroy_surface_only(wl_ctx_t *ctx)
 {
 	if (ctx->ptr_surface == ctx->pop_surface)
 		ctx->ptr_surface = NULL;
+	if (ctx->kb_surface == ctx->pop_surface)
+		ctx->kb_surface = NULL;
 	if (ctx->pop_layer) {
 		zwlr_layer_surface_v1_destroy(ctx->pop_layer);
 		ctx->pop_layer = NULL;
@@ -383,6 +387,10 @@ static void pop_ensure_mapped(wl_ctx_t *ctx)
 	}
 
 	if (ctx->pop_surface) {
+		if (ctx->pop_layer) {
+			zwlr_layer_surface_v1_set_keyboard_interactivity(
+				ctx->pop_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+		}
 		if (ctx->pop_configured)
 			pop_render(ctx);
 		return;
@@ -696,6 +704,47 @@ static const struct wl_pointer_listener PTR_LISTENER = {
 	.axis_discrete = on_ptr_axis_discrete,
 };
 
+static void reset_xkb_depressed_mods(wl_ctx_t *ctx)
+{
+	if (!ctx->xkb_state)
+		return;
+	xkb_mod_mask_t locked = xkb_state_serialize_mods(
+		ctx->xkb_state, XKB_STATE_MODS_LOCKED);
+	xkb_layout_index_t grp = xkb_state_serialize_layout(
+		ctx->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+	xkb_state_update_mask(ctx->xkb_state, 0, 0, locked, 0, 0, grp);
+}
+
+static void release_wl_pointer(wl_ctx_t *ctx)
+{
+	if (!ctx->pointer)
+		return;
+	ctx->ptr_surface = NULL;
+	ctx->st->dragging_vol = false;
+	ctx->st->dragging_bright = false;
+	if (wl_pointer_get_version(ctx->pointer) >= WL_POINTER_RELEASE_SINCE_VERSION)
+		wl_pointer_release(ctx->pointer);
+	else
+		wl_pointer_destroy(ctx->pointer);
+	ctx->pointer = NULL;
+}
+
+static void release_wl_keyboard(wl_ctx_t *ctx)
+{
+	if (!ctx->keyboard)
+		return;
+	ctx->kb_surface = NULL;
+	if (wl_keyboard_get_version(ctx->keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION)
+		wl_keyboard_release(ctx->keyboard);
+	else
+		wl_keyboard_destroy(ctx->keyboard);
+	ctx->keyboard = NULL;
+	if (ctx->xkb_state) {
+		xkb_state_unref(ctx->xkb_state);
+		ctx->xkb_state = ctx->xkb_keymap ? xkb_state_new(ctx->xkb_keymap) : NULL;
+	}
+}
+
 static void on_kb_keymap(void *data, struct wl_keyboard *kb, uint32_t fmt,
                          int32_t fd, uint32_t size)
 {
@@ -709,8 +758,14 @@ static void on_kb_keymap(void *data, struct wl_keyboard *kb, uint32_t fmt,
 	close(fd);
 	if (map == MAP_FAILED) return;
 
-	if (ctx->xkb_state) xkb_state_unref(ctx->xkb_state);
-	if (ctx->xkb_keymap) xkb_keymap_unref(ctx->xkb_keymap);
+	if (ctx->xkb_state) {
+		xkb_state_unref(ctx->xkb_state);
+		ctx->xkb_state = NULL;
+	}
+	if (ctx->xkb_keymap) {
+		xkb_keymap_unref(ctx->xkb_keymap);
+		ctx->xkb_keymap = NULL;
+	}
 	ctx->xkb_keymap = xkb_keymap_new_from_string(
 		ctx->xkb_ctx, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
 	munmap(map, size);
@@ -718,10 +773,25 @@ static void on_kb_keymap(void *data, struct wl_keyboard *kb, uint32_t fmt,
 		ctx->xkb_state = xkb_state_new(ctx->xkb_keymap);
 }
 
-static void on_kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *ks)
-{ (void)d; (void)k; (void)s; (void)sf; (void)ks; }
-static void on_kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf)
-{ (void)d; (void)k; (void)s; (void)sf; }
+static void on_kb_enter(void *data, struct wl_keyboard *k, uint32_t s,
+                        struct wl_surface *sf, struct wl_array *ks)
+{
+	(void)k; (void)s; (void)ks;
+	wl_ctx_t *ctx = data;
+	ctx->kb_surface = sf;
+	/* Clear any stale depressed/latched modifier bits before compositor sends fresh modifiers */
+	reset_xkb_depressed_mods(ctx);
+}
+
+static void on_kb_leave(void *data, struct wl_keyboard *k, uint32_t s,
+                        struct wl_surface *sf)
+{
+	(void)k; (void)s;
+	wl_ctx_t *ctx = data;
+	if (ctx->kb_surface == sf)
+		ctx->kb_surface = NULL;
+	reset_xkb_depressed_mods(ctx);
+}
 
 static void on_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
                       uint32_t time, uint32_t key, uint32_t state)
@@ -773,13 +843,22 @@ static const struct wl_keyboard_listener KB_LISTENER = {
 static void on_seat_caps(void *data, struct wl_seat *seat, uint32_t caps)
 {
 	wl_ctx_t *ctx = data;
-	if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ctx->pointer) {
-		ctx->pointer = wl_seat_get_pointer(seat);
-		wl_pointer_add_listener(ctx->pointer, &PTR_LISTENER, ctx);
+	if (caps & WL_SEAT_CAPABILITY_POINTER) {
+		if (!ctx->pointer) {
+			ctx->pointer = wl_seat_get_pointer(seat);
+			wl_pointer_add_listener(ctx->pointer, &PTR_LISTENER, ctx);
+		}
+	} else if (ctx->pointer) {
+		release_wl_pointer(ctx);
 	}
-	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !ctx->keyboard) {
-		ctx->keyboard = wl_seat_get_keyboard(seat);
-		wl_keyboard_add_listener(ctx->keyboard, &KB_LISTENER, ctx);
+
+	if (caps & WL_SEAT_CAPABILITY_KEYBOARD) {
+		if (!ctx->keyboard) {
+			ctx->keyboard = wl_seat_get_keyboard(seat);
+			wl_keyboard_add_listener(ctx->keyboard, &KB_LISTENER, ctx);
+		}
+	} else if (ctx->keyboard) {
+		release_wl_keyboard(ctx);
 	}
 }
 
@@ -804,6 +883,7 @@ static void on_reg_global(void *data, struct wl_registry *reg, uint32_t name,
 	} else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
 		ctx->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1);
 	} else if (strcmp(iface, wl_seat_interface.name) == 0 && !ctx->seat) {
+		ctx->seat_reg_name = name;
 		ctx->seat = wl_registry_bind(reg, name, &wl_seat_interface,
 		                             version < 5 ? version : 5);
 		wl_seat_add_listener(ctx->seat, &SEAT_LISTENER, ctx);
@@ -826,6 +906,17 @@ static void on_reg_remove(void *data, struct wl_registry *reg, uint32_t name)
 {
 	(void)reg;
 	wl_ctx_t *ctx = data;
+	if (ctx->seat && ctx->seat_reg_name == name) {
+		release_wl_pointer(ctx);
+		release_wl_keyboard(ctx);
+		if (wl_seat_get_version(ctx->seat) >= WL_SEAT_RELEASE_SINCE_VERSION)
+			wl_seat_release(ctx->seat);
+		else
+			wl_seat_destroy(ctx->seat);
+		ctx->seat = NULL;
+		ctx->seat_reg_name = 0;
+		return;
+	}
 	for (int i = 0; i < MAX_WL_OUTPUTS; i++) {
 		if (ctx->outputs[i].used && ctx->outputs[i].reg_name == name) {
 			struct wl_output *removed = ctx->outputs[i].wl_out;
@@ -1099,9 +1190,14 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 		if (ctx.outputs[i].used && ctx.outputs[i].wl_out)
 			wl_output_destroy(ctx.outputs[i].wl_out);
 	}
-	if (ctx.pointer) wl_pointer_destroy(ctx.pointer);
-	if (ctx.keyboard) wl_keyboard_destroy(ctx.keyboard);
-	if (ctx.seat) wl_seat_destroy(ctx.seat);
+	release_wl_pointer(&ctx);
+	release_wl_keyboard(&ctx);
+	if (ctx.seat) {
+		if (wl_seat_get_version(ctx.seat) >= WL_SEAT_RELEASE_SINCE_VERSION)
+			wl_seat_release(ctx.seat);
+		else
+			wl_seat_destroy(ctx.seat);
+	}
 	if (ctx.layer_shell) zwlr_layer_shell_v1_destroy(ctx.layer_shell);
 	if (ctx.shm) wl_shm_destroy(ctx.shm);
 	if (ctx.compositor) wl_compositor_destroy(ctx.compositor);

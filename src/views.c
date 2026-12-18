@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -405,6 +406,21 @@ void shell_handle_ipc_command(shell_state_t *st, const char *raw_cmd,
 		         st->dock_expanded ? "expanded" : "collapsed");
 		return;
 	}
+	if (strcmp(cmd, "search-status") == 0) {
+		const char *q = (st->active_view == VIEW_WALLPAPER) ? st->wall_search : st->search;
+		int cnt = (st->active_view == VIEW_WALLPAPER) ? st->wall_filtered_count : st->filtered_count;
+		const char *top = "";
+		if (st->active_view == VIEW_APP_MENU && st->filtered_count > 0 &&
+		    st->app_selected >= 0 && st->app_selected < st->filtered_count) {
+			top = st->apps.items[st->filtered[st->app_selected]].name;
+		} else if (st->active_view == VIEW_WALLPAPER && st->wall_filtered_count > 0 &&
+		           st->wall_selected >= 0 && st->wall_selected < st->wall_filtered_count) {
+			top = st->wallpapers.items[st->wall_filtered[st->wall_selected]].title;
+		}
+		snprintf(reply, cap, "OK view=%s query=%s count=%d selected=%s\n",
+		         shell_view_to_name(st->active_view), q, cnt, top);
+		return;
+	}
 	if (strcmp(cmd, "hide") == 0) {
 		st->want_dismiss = true;
 		if (st->dock_expanded)
@@ -517,7 +533,7 @@ void shell_state_fini(shell_state_t *st)
 void shell_state_refresh(shell_state_t *st)
 {
 	ipc_wm_get_status(&st->wm);
-	if (st->active_view == VIEW_QUICK_SETTINGS || st->active_view == VIEW_APP_MENU)
+	if (st->active_view == VIEW_QUICK_SETTINGS)
 		ipc_quick_state_refresh(&st->qs, &st->wm);
 	ipc_get_current_wallpaper(&st->wm, st->active_wallpaper, sizeof(st->active_wallpaper));
 }
@@ -543,7 +559,16 @@ void shell_state_open_view(shell_state_t *st, shell_view_t view)
 		st->app_selected = 0;
 		desktop_apps_load(&st->apps);
 		refilter_apps(st);
-		ipc_quick_state_refresh(&st->qs, &st->wm);
+		if (!st->qs.kernel_rel[0]) {
+			struct utsname uts;
+			if (uname(&uts) == 0) {
+				snprintf(st->qs.kernel_rel, sizeof(st->qs.kernel_rel),
+				         "%s %s", uts.sysname, uts.release);
+			} else {
+				snprintf(st->qs.kernel_rel, sizeof(st->qs.kernel_rel),
+				         "Linux curve");
+			}
+		}
 	} else if (view == VIEW_WINDOW_MENU) {
 		st->win_selected = 0;
 	} else if (view == VIEW_CALENDAR) {

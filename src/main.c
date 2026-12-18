@@ -16,7 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CURVE_SHELL_VERSION "0.2.2"
+#define CURVE_SHELL_VERSION "0.2.3"
 
 static void usage(FILE *out)
 {
@@ -294,7 +294,7 @@ static int run_render_proofs(const char *dir)
 			ui_fill_rect(&s, 0, 0, W, 38, 0xFF181416u);
 			ui_fill_rect(&s, 0, 37, W, 1, 0xFF32282Bu);
 			ui_draw_glyph_centered(&s, fonts.icon, 24.0f, 19.0f, 0xFFEA8383u, PB_CURVE_LINUX);
-			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.2 Visual Proof (4-Color Semantic Icons + Click-Outside-Orbs Dock)");
+			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.3 Visual Proof (4-Color Semantic Icons + Post-Wake Seat Focus)");
 
 			st.active_view = VIEW_APP_MENU;
 			view_render_popover(&st, &s, &fonts, 12, 46);

@@ -573,6 +573,67 @@ static void test_ws_autoclose_shortcuts_and_xcursor(void)
 	printf("PASS: test_ws_autoclose_shortcuts_and_xcursor\n");
 }
 
+static void test_filter_typing_backspace_and_search_status(void)
+{
+	char tmpdir[] = "/tmp/curve-shell-type-XXXXXX";
+	assert(mkdtemp(tmpdir) != NULL);
+
+	char p_ee[256];
+	snprintf(p_ee, sizeof(p_ee), "%s/ee.desktop", tmpdir);
+	FILE *f = fopen(p_ee, "w");
+	assert(f != NULL);
+	fprintf(f,
+		"[Desktop Entry]\n"
+		"Type=Application\n"
+		"Name=Easy Editor\n"
+		"Comment=Lightweight text editor\n"
+		"Exec=ee\n"
+		"Categories=Utility;TextEditor;\n");
+	fclose(f);
+
+	shell_state_t st;
+	shell_state_init(&st);
+	shell_state_open_view(&st, VIEW_APP_MENU);
+	assert(st.qs.kernel_rel[0] != '\0');
+
+	memset(&st.apps, 0, sizeof(st.apps));
+	desktop_apps_scan_dir(&st.apps, tmpdir, false);
+	desktop_apps_add_fallbacks(&st.apps);
+	st.filtered_count = desktop_apps_filter(&st.apps, "", st.filtered, MAX_DESKTOP_APPS);
+	assert(st.filtered_count >= 8);
+
+	/* Type "easyz", then BackSpace -> "easy" -> filters uniquely to "Easy Editor" */
+	view_key_event(&st, XKB_KEY_e, "e");
+	view_key_event(&st, XKB_KEY_a, "a");
+	view_key_event(&st, XKB_KEY_s, "s");
+	view_key_event(&st, XKB_KEY_y, "y");
+	view_key_event(&st, XKB_KEY_z, "z");
+	assert(strcmp(st.search, "easyz") == 0);
+	assert(st.filtered_count == 0);
+
+	view_key_event(&st, XKB_KEY_BackSpace, "");
+	assert(strcmp(st.search, "easy") == 0);
+	assert(st.filtered_count == 1);
+	assert(strcmp(st.apps.items[st.filtered[st.app_selected]].name, "Easy Editor") == 0);
+
+	char reply[256];
+	bool quit = false;
+	shell_handle_ipc_command(&st, "search-status\n", reply, sizeof(reply), &quit);
+	assert(strstr(reply, "view=app-menu") != NULL);
+	assert(strstr(reply, "query=easy") != NULL);
+	assert(strstr(reply, "count=1") != NULL);
+	assert(strstr(reply, "selected=Easy Editor") != NULL);
+
+	/* Escape dismisses cleanly */
+	view_key_event(&st, XKB_KEY_Escape, "");
+	assert(st.want_dismiss == true);
+
+	shell_state_fini(&st);
+	unlink(p_ee);
+	rmdir(tmpdir);
+	printf("PASS: test_filter_typing_backspace_and_search_status\n");
+}
+
 int main(void)
 {
 	test_calendar_math();
@@ -584,6 +645,7 @@ int main(void)
 	test_recursive_wallpaper_scanner_and_thumbs();
 	test_dock_click_outside_orbs_collapses();
 	test_ws_autoclose_shortcuts_and_xcursor();
-	printf("ALL CURVE-SHELL 0.2.2 UNIT TESTS PASSED\n");
+	test_filter_typing_backspace_and_search_status();
+	printf("ALL CURVE-SHELL 0.2.3 UNIT TESTS PASSED\n");
 	return 0;
 }

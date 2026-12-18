@@ -52,6 +52,7 @@ typedef struct x11_ctx {
 
 	/* Popover override-redirect window */
 	xcb_window_t pop_win;
+	xcb_window_t saved_focus_win;
 	bool pop_mapped;
 	bool pop_kb_grabbed;
 	int card_x, card_y, card_w, card_h;
@@ -402,6 +403,61 @@ static void blit_composited_to_window(x11_ctx_t *ctx, xcb_window_t win,
 	xcb_flush(ctx->conn);
 }
 
+static void x11_save_prev_focus(x11_ctx_t *ctx)
+{
+	xcb_get_input_focus_reply_t *rep = xcb_get_input_focus_reply(
+		ctx->conn, xcb_get_input_focus(ctx->conn), NULL);
+	if (!rep)
+		return;
+	if (rep->focus != ctx->pop_win && rep->focus != ctx->dock_win)
+		ctx->saved_focus_win = rep->focus;
+	free(rep);
+}
+
+static void x11_restore_prev_focus(x11_ctx_t *ctx)
+{
+	if (ctx->saved_focus_win != XCB_NONE &&
+	    ctx->saved_focus_win != XCB_INPUT_FOCUS_POINTER_ROOT) {
+		xcb_void_cookie_t ck = xcb_set_input_focus_checked(
+			ctx->conn, XCB_INPUT_FOCUS_POINTER_ROOT,
+			ctx->saved_focus_win, XCB_CURRENT_TIME);
+		xcb_generic_error_t *err = xcb_request_check(ctx->conn, ck);
+		if (err) {
+			free(err);
+			xcb_set_input_focus(ctx->conn, XCB_INPUT_FOCUS_POINTER_ROOT,
+			                    XCB_INPUT_FOCUS_POINTER_ROOT, XCB_CURRENT_TIME);
+		}
+	}
+	ctx->saved_focus_win = XCB_NONE;
+}
+
+static void x11_acquire_pop_keyboard(x11_ctx_t *ctx, bool need_kb)
+{
+	if (!ctx->keysyms)
+		ctx->keysyms = xcb_key_symbols_alloc(ctx->conn);
+
+	/* Ensure pop_win holds X11 input focus immediately (even across VT switch
+	 * or while a passive WM shortcut grab is still releasing). */
+	xcb_set_input_focus(ctx->conn, XCB_INPUT_FOCUS_POINTER_ROOT,
+	                    ctx->pop_win, XCB_CURRENT_TIME);
+
+	if (need_kb) {
+		if (!ctx->pop_kb_grabbed) {
+			xcb_grab_keyboard_cookie_t gck = xcb_grab_keyboard(
+				ctx->conn, 1, ctx->pop_win, XCB_CURRENT_TIME,
+				XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+			xcb_grab_keyboard_reply_t *grep = xcb_grab_keyboard_reply(
+				ctx->conn, gck, NULL);
+			ctx->pop_kb_grabbed = (grep && grep->status == XCB_GRAB_STATUS_SUCCESS);
+			free(grep);
+		}
+	} else if (ctx->pop_kb_grabbed) {
+		xcb_ungrab_keyboard(ctx->conn, XCB_CURRENT_TIME);
+		ctx->pop_kb_grabbed = false;
+	}
+	xcb_flush(ctx->conn);
+}
+
 static void x11_pop_hide(x11_ctx_t *ctx)
 {
 	if (ctx->pop_mapped) {
@@ -411,10 +467,12 @@ static void x11_pop_hide(x11_ctx_t *ctx)
 			ctx->pop_kb_grabbed = false;
 		}
 		xcb_unmap_window(ctx->conn, ctx->pop_win);
+		x11_restore_prev_focus(ctx);
 		xcb_flush(ctx->conn);
 		ctx->pop_mapped = false;
 	} else if (ctx->pop_kb_grabbed) {
 		xcb_ungrab_keyboard(ctx->conn, XCB_CURRENT_TIME);
+		x11_restore_prev_focus(ctx);
 		xcb_flush(ctx->conn);
 		ctx->pop_kb_grabbed = false;
 	}
@@ -498,25 +556,17 @@ static void x11_pop_render(x11_ctx_t *ctx)
 
 		bool need_kb = view_needs_text_input(ctx->st->active_view);
 		if (!ctx->pop_mapped) {
+			x11_save_prev_focus(ctx);
 			xcb_map_window(ctx->conn, ctx->pop_win);
 			xcb_grab_pointer(ctx->conn, 1, ctx->pop_win,
 			                 XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE |
 			                 XCB_EVENT_MASK_POINTER_MOTION,
 			                 XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
 			                 XCB_NONE, ctx->cursor, XCB_CURRENT_TIME);
-			if (need_kb) {
-				xcb_grab_keyboard(ctx->conn, 1, ctx->pop_win, XCB_CURRENT_TIME,
-				                  XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-				ctx->pop_kb_grabbed = true;
-			}
 			ctx->pop_mapped = true;
-		} else if (need_kb && !ctx->pop_kb_grabbed) {
-			xcb_grab_keyboard(ctx->conn, 1, ctx->pop_win, XCB_CURRENT_TIME,
-			                  XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-			ctx->pop_kb_grabbed = true;
-		} else if (!need_kb && ctx->pop_kb_grabbed) {
-			xcb_ungrab_keyboard(ctx->conn, XCB_CURRENT_TIME);
-			ctx->pop_kb_grabbed = false;
+			x11_acquire_pop_keyboard(ctx, need_kb);
+		} else {
+			x11_acquire_pop_keyboard(ctx, need_kb);
 		}
 
 		blit_composited_to_window(ctx, ctx->pop_win, ctx->pop_pixels,
@@ -713,6 +763,12 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 				                    ctx->dock_size, ctx->dock_size, e->detail, pressed);
 			}
 		}
+		break;
+	}
+	case XCB_MAPPING_NOTIFY: {
+		xcb_mapping_notify_event_t *me = (xcb_mapping_notify_event_t *)ev;
+		if (ctx->keysyms)
+			xcb_refresh_keyboard_mapping(ctx->keysyms, me);
 		break;
 	}
 	case XCB_KEY_PRESS: {
@@ -1084,7 +1140,11 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 			nfds++;
 		}
 
-		int poll_ms = (ctx.dock_mapped && (st->dock_expanded || st->dock_rearm_leave)) ? 60 : 500;
+		bool pending_kb_grab = (ctx.pop_mapped &&
+		                        view_needs_text_input(st->active_view) &&
+		                        !ctx.pop_kb_grabbed);
+		int poll_ms = pending_kb_grab ? 20 :
+		              ((ctx.dock_mapped && (st->dock_expanded || st->dock_rearm_leave)) ? 60 : 500);
 		int pr = poll(fds, nfds, poll_ms);
 		if (pr < 0) {
 			if (errno == EINTR) continue;
@@ -1108,6 +1168,9 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 		}
 		if (sub_idx >= 0 && (fds[sub_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
 			drain_wm_sub_x11(&ctx);
+		}
+		if (ctx.pop_mapped && view_needs_text_input(st->active_view) && !ctx.pop_kb_grabbed) {
+			x11_acquire_pop_keyboard(&ctx, true);
 		}
 		x11_poll_expanded_dock(&ctx);
 		check_bg_updates_x11(&ctx);
