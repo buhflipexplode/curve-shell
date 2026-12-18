@@ -2,6 +2,8 @@
 #include "../src/backend.h"
 #include "../src/desktop_apps.h"
 #include "../src/dock_config.h"
+#include "../src/dock_icons.h"
+#include "../src/dock_smart.h"
 #include "../src/ipc.h"
 #include "../src/pebble.h"
 #include "../src/theme.h"
@@ -15,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -676,13 +679,13 @@ static void test_qs_mic_and_audio_switcher(void)
 	shell_state_init(&st);
 	audio_set_runner(fake_audio_runner);
 
-	/* Case 1: 0 real mics -> compact card height without Microphone row (with Corner Dock switch) */
+	/* Case 1: 0 real mics -> compact card height without Microphone row (with 3-mode Dock tile) */
 	memset(&st.audio, 0, sizeof(st.audio));
 	st.active_view = VIEW_QUICK_SETTINGS;
 	int x0, y0, w0, h0;
 	view_card_rect(&st, 1280, 720, &x0, &y0, &w0, &h0);
 	assert(w0 == 300);
-	assert(h0 == 444); /* 392 + 52 with Corner Dock row and 0 audio devices */
+	assert(h0 == 462); /* 410 + 52 with 52px 3-mode Dock tile and 0 audio devices */
 	assert(!audio_has_mic(&st.audio));
 
 	/* Case 2: 1 sink + 2 real mics + 2 cards (1 sleeping) -> mic slider + selectors */
@@ -726,16 +729,16 @@ static void test_qs_mic_and_audio_switcher(void)
 	assert(audio_has_mic(&st.audio));
 	assert(h1 > h0 + 100); /* mic slider + output/input selectors */
 
-	/* Click mic mute button at (18, 392+24 = 416) */
+	/* Click mic mute button at (18, 410+24 = 434) */
 	g_fake_audio_calls = 0;
-	view_pointer_button(&st, 18, 416, 1, true);
-	view_pointer_button(&st, 18, 416, 1, false);
+	view_pointer_button(&st, 18, 434, 1, true);
+	view_pointer_button(&st, 18, 434, 1, false);
 	assert(g_fake_audio_calls > 0);
 	assert(st.audio.sources[0].muted == true);
 	assert(strstr(g_last_audio_cmd, "set-source-mute") != NULL);
 
 	/* Scroll wheel on mic slider changes volume */
-	st.hover_y = 416;
+	st.hover_y = 434;
 	view_pointer_scroll(&st, -1); /* up -> +5% */
 	assert(st.audio.sources[0].vol_pct == 85);
 	assert(strstr(g_last_audio_cmd, "set-source-volume") != NULL);
@@ -1021,18 +1024,27 @@ static void test_app_menu_pin_and_dock_context_menu(void)
 	assert(dock_config_is_pinned(&st.dock_cfg, slot0_id) == was_pinned);
 	assert(st.want_dismiss == false);
 
-	/* Quick Settings Corner Dock toggle switch at y=290..326 */
+	/* Quick Settings 3-mode Dock cycle tile at y=292..344: Corner -> Vertical -> Off -> Corner */
 	shell_state_open_view(&st, VIEW_QUICK_SETTINGS);
+	assert(st.dock_mode == DOCK_MODE_CORNER);
 	assert(st.dock_hidden == false);
-	assert(view_compute_hover_id(&st, 150, 308) == 251);
-	view_pointer_button(&st, 150, 308, 1u, true);
+	assert(view_compute_hover_id(&st, 150, 315) == 251);
+	view_pointer_button(&st, 150, 315, 1u, true);
+	assert(st.dock_mode == DOCK_MODE_VERTICAL);
+	assert(st.dock_hidden == false);
+	view_pointer_button(&st, 150, 315, 1u, true);
+	assert(st.dock_mode == DOCK_MODE_OFF);
 	assert(st.dock_hidden == true);
-	view_pointer_button(&st, 150, 308, 1u, true);
+	view_pointer_button(&st, 150, 315, 1u, true);
+	assert(st.dock_mode == DOCK_MODE_CORNER);
 	assert(st.dock_hidden == false);
 
-	/* Expanded dock right-click context menu: Move Left, Move Right, Unpin, Hide Dock */
+	/* Expanded dock right-click context menu: Launch, Move Left, Move Right, Unpin, Vertical Dock, Turn Off */
 	dock_config_defaults(&st.dock_cfg);
-	st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+	memset(&st.wm_wins, 0, sizeof(st.wm_wins));
+	st.wm.apps_running[0] = '\0';
+	st.wm.focused_app[0] = '\0';
+	dock_rebuild_entries(&st);
 	st.dock_scroll = 0;
 	st.dock_expanded = true;
 	/* Rotate by +1 so "settings" (idx 4) is in visible slot 3 (101 deg -> x=144, y=62) */
@@ -1042,34 +1054,40 @@ static void test_app_menu_pin_and_dock_context_menu(void)
 	assert(st.dock_ctx_open == true);
 	assert(st.dock_ctx_item_idx == 4);
 
-	/* Click row 0 ("Move Left") -> "settings" moves from index 4 to 3 */
-	int row0_x = st.dock_ctx_x + 20;
-	int row0_y = st.dock_ctx_y + 16;
-	assert(dock_ctx_hit_row(&st, row0_x, row0_y) == 0);
-	dock_pointer_button(&st, row0_x, row0_y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	/* Find and execute "Move Left" -> "settings" moves from index 4 to 3 */
+	int move_left_row = -1;
+	for (int r = 0; r < st.dock_ctx.row_count; r++)
+		if (st.dock_ctx.rows[r].action == DOCK_CTX_MOVE_PREV) move_left_row = r;
+	assert(move_left_row >= 0);
+	dock_execute_ctx_row(&st, move_left_row);
 	assert(st.dock_ctx_open == false);
 	assert(strcmp(st.dock_cfg.pinned[3], "settings") == 0);
 
-	/* Re-open context menu on slot 3 (still idx 4, now "ee") and click row 2 ("Unpin from Dock") */
+	/* Re-open context menu on slot 3 (still idx 4, now "ee") and click "Unpin" */
 	dock_pointer_button(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
 	assert(st.dock_ctx_open == true);
 	assert(st.dock_ctx_item_idx == 4);
-	int row2_y = st.dock_ctx_y + 68;
-	assert(dock_ctx_hit_row(&st, st.dock_ctx_x + 20, row2_y) == 2);
-	dock_pointer_button(&st, st.dock_ctx_x + 20, row2_y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	int unpin_row = -1;
+	for (int r = 0; r < st.dock_ctx.row_count; r++)
+		if (st.dock_ctx.rows[r].action == DOCK_CTX_UNPIN) unpin_row = r;
+	assert(unpin_row >= 0);
+	dock_execute_ctx_row(&st, unpin_row);
 	assert(st.dock_item_count == 4);
 	assert(st.dock_scroll == 0); /* normalized cleanly when count drops to <= DOCK_VISIBLE_SLOTS */
 	assert(!dock_config_is_pinned(&st.dock_cfg, "ee"));
 
-	/* Re-open context menu on slot 3 (now "settings" at 101 deg -> x=144, y=62) and click row 3 ("Hide Dock") */
+	/* Re-open context menu on slot 3 (now "settings" at 101 deg -> x=144, y=62) and click "Turn Dock Off" */
 	int hit = -1;
 	assert(dock_hit_orb(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, &hit));
 	assert(hit == 3);
 	dock_pointer_button(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
 	assert(st.dock_ctx_open == true);
-	int row3_y = st.dock_ctx_y + 100;
-	assert(dock_ctx_hit_row(&st, st.dock_ctx_x + 20, row3_y) == 3);
-	dock_pointer_button(&st, st.dock_ctx_x + 20, row3_y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	int off_row = -1;
+	for (int r = 0; r < st.dock_ctx.row_count; r++)
+		if (st.dock_ctx.rows[r].action == DOCK_CTX_MODE_OFF) off_row = r;
+	assert(off_row >= 0);
+	dock_execute_ctx_row(&st, off_row);
+	assert(st.dock_mode == DOCK_MODE_OFF);
 	assert(st.dock_hidden == true);
 	assert(st.dock_expanded == false);
 
@@ -1133,8 +1151,7 @@ static void test_dock_revolver_fixed_size_and_cyclic_scroll(void)
 			else snprintf(id, sizeof(id), "pin-%02d", i);
 			assert(dock_config_pin(&st.dock_cfg, id));
 		}
-		st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps,
-		                                        st.dock_items, DOCK_MAX_PINNED);
+		dock_rebuild_entries(&st);
 		assert(st.dock_item_count == counts[c]);
 
 		int gw = 0, gh = 0;
@@ -1202,10 +1219,11 @@ static void test_dock_revolver_fixed_size_and_cyclic_scroll(void)
 	dock_pointer_button(&st, (int)s1x, (int)s1y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
 	assert(st.dock_ctx_open == true);
 	assert(st.dock_ctx_item_idx == 5);
-	int r1_x = st.dock_ctx_x + 20;
-	int r1_y = st.dock_ctx_y + 42; /* row 1 = Move Right */
-	assert(dock_ctx_hit_row(&st, r1_x, r1_y) == 1);
-	dock_pointer_button(&st, r1_x, r1_y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	int mr_row = -1;
+	for (int r = 0; r < st.dock_ctx.row_count; r++)
+		if (st.dock_ctx.rows[r].action == DOCK_CTX_MOVE_NEXT) mr_row = r;
+	assert(mr_row >= 0);
+	dock_execute_ctx_row(&st, mr_row);
 	assert(st.dock_ctx_open == false);
 	assert(strcmp(st.dock_cfg.pinned[5], "pin-06") == 0);
 	assert(strcmp(st.dock_cfg.pinned[6], "pin-05") == 0);
@@ -1214,9 +1232,11 @@ static void test_dock_revolver_fixed_size_and_cyclic_scroll(void)
 	dock_pointer_button(&st, (int)s1x, (int)s1y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
 	assert(st.dock_ctx_open == true);
 	assert(st.dock_ctx_item_idx == 5);
-	int r2_y = st.dock_ctx_y + 68; /* row 2 = Unpin from Dock */
-	assert(dock_ctx_hit_row(&st, st.dock_ctx_x + 20, r2_y) == 2);
-	dock_pointer_button(&st, st.dock_ctx_x + 20, r2_y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	int up_row = -1;
+	for (int r = 0; r < st.dock_ctx.row_count; r++)
+		if (st.dock_ctx.rows[r].action == DOCK_CTX_UNPIN) up_row = r;
+	assert(up_row >= 0);
+	dock_execute_ctx_row(&st, up_row);
 	assert(st.dock_item_count == 19);
 	assert(!dock_config_is_pinned(&st.dock_cfg, "pin-06"));
 	assert(dock_config_is_pinned(&st.dock_cfg, "pin-05"));
@@ -1243,6 +1263,161 @@ static void test_dock_revolver_fixed_size_and_cyclic_scroll(void)
 	printf("PASS: test_dock_revolver_fixed_size_and_cyclic_scroll\n");
 }
 
+static void test_wave35_3mode_vertical_and_smart_dock(void)
+{
+	/* 1. 3-mode dock config parse/format + legacy dock_hidden backward compatibility */
+	dock_config_t cfg;
+	assert(dock_config_parse("dock_mode=vertical\npinned=foot,firefox\n", &cfg));
+	assert(cfg.dock_mode == DOCK_MODE_VERTICAL);
+	assert(cfg.dock_hidden == false);
+	assert(cfg.pinned_count == 2);
+
+	assert(dock_config_parse("dock_hidden=1\npinned=foot\n", &cfg));
+	assert(cfg.dock_mode == DOCK_MODE_OFF);
+	assert(cfg.dock_hidden == true);
+
+	assert(dock_config_parse("dock_hidden=0\npinned=foot\n", &cfg));
+	assert(cfg.dock_mode == DOCK_MODE_CORNER);
+	assert(cfg.dock_hidden == false);
+
+	assert(dock_mode_next(DOCK_MODE_CORNER) == DOCK_MODE_VERTICAL);
+	assert(dock_mode_next(DOCK_MODE_VERTICAL) == DOCK_MODE_OFF);
+	assert(dock_mode_next(DOCK_MODE_OFF) == DOCK_MODE_CORNER);
+
+	char fmt[512];
+	dock_config_set_mode(&cfg, DOCK_MODE_VERTICAL);
+	assert(dock_config_format(&cfg, fmt, sizeof(fmt)) > 0);
+	assert(strstr(fmt, "dock_mode=vertical\n") != NULL);
+	assert(strstr(fmt, "dock_hidden=0\n") != NULL);
+
+	/* 2. Parabolic / raised-cosine hover magnification math */
+	assert(fabsf(dock_mag_scale(0.0f, 115.0f, 1.50f, 1.0f) - 1.50f) < 0.001f);
+	float mid_s = dock_mag_scale(57.5f, 115.0f, 1.50f, 1.0f);
+	assert(fabsf(mid_s - 1.25f) < 0.001f);
+	assert(fabsf(dock_mag_scale(115.0f, 115.0f, 1.50f, 1.0f) - 1.00f) < 0.001f);
+	assert(fabsf(dock_mag_scale(200.0f, 115.0f, 1.50f, 1.0f) - 1.00f) < 0.001f);
+	assert(fabsf(dock_mag_scale(0.0f, 115.0f, 1.50f, 0.0f) - 1.00f) < 0.001f);
+	/* Symmetry */
+	assert(fabsf(dock_mag_scale(-30.0f, 115.0f, 1.50f, 1.0f) -
+	             dock_mag_scale(+30.0f, 115.0f, 1.50f, 1.0f)) < 0.0001f);
+
+	/* 3. Window list IPC parser + pinned & running-unpinned merge */
+	const char *win_kv =
+		"id=11 ws=1 focused=1 minimized=0 maximized=0 fullscreen=0 floating=0 x=10 y=46 w=600 h=600 app=foot title=oksh main\n"
+		"id=12 ws=2 focused=0 minimized=0 maximized=0 fullscreen=0 floating=0 x=10 y=46 w=600 h=600 app=foot title=oksh aux\n"
+		"id=21 ws=3 focused=0 minimized=1 maximized=0 fullscreen=0 floating=0 x=10 y=46 w=600 h=600 app=org.xfce.thunar title=Files\n"
+		"id=31 ws=1 focused=0 minimized=0 maximized=0 fullscreen=0 floating=1 x=1230 y=100 w=45 h=300 app=mpv title=clip.mp4\n"
+		"id=32 ws=1 focused=0 minimized=0 maximized=0 fullscreen=0 floating=1 x=20 y=100 w=300 h=300 app=mpv title=clip2.mp4\n"
+		"END\n";
+	wm_window_list_t wl;
+	ipc_wm_windows_parse(win_kv, &wl);
+	assert(wl.count == 5);
+	assert(wl.items[0].id == 11 && wl.items[0].focused && strcmp(wl.items[0].app_id, "foot") == 0);
+	assert(strcmp(wl.items[0].title, "oksh main") == 0);
+	assert(wl.items[2].minimized == true && wl.items[2].ws == 3);
+
+	desktop_app_list_t apps;
+	memset(&apps, 0, sizeof(apps));
+	desktop_apps_add_fallbacks(&apps);
+	dock_config_defaults(&cfg);
+	wm_status_t wm;
+	memset(&wm, 0, sizeof(wm));
+	wm.ws = 1;
+
+	dock_entry_t entries[DOCK_MAX_ENTRIES];
+	int pin_cnt = 0;
+	int total = dock_build_entries(&cfg, &apps, &wl, &wm, entries, DOCK_MAX_ENTRIES, &pin_cnt);
+	assert(pin_cnt == 5);
+	assert(total == 6); /* 5 pinned + 1 deduplicated unpinned running app (mpv) */
+	assert(entries[0].pinned && entries[0].running && entries[0].focused && entries[0].win_count == 2);
+	assert(entries[1].pinned && !entries[1].running); /* firefox not running */
+	assert(entries[2].pinned && entries[2].running && !entries[2].focused && entries[2].win_count == 1); /* org.xfce.thunar matched thunar! */
+	assert(!entries[5].pinned && entries[5].running && entries[5].win_count == 2 && strcasecmp(entries[5].id, "mpv") == 0);
+
+	/* 4. Smart click dispatch (launch / focus / cycle-multi-window / minimize-single / middle-new) */
+	dock_click_plan_t plan;
+	/* Not running (firefox) -> launch + bounce */
+	dock_decide_click_action(&entries[1], 1, 1u, &plan);
+	assert(plan.action == DOCK_ACT_LAUNCH && plan.start_bounce == true);
+	/* Running & unfocused (thunar on ws=3) -> focus window 21 */
+	dock_decide_click_action(&entries[2], 1, 1u, &plan);
+	assert(plan.action == DOCK_ACT_FOCUS_WIN && plan.target_win_id == 21);
+	/* Running & focused with 2 windows (foot: 11 focused, 12 second) -> cycle to 12 */
+	dock_decide_click_action(&entries[0], 1, 1u, &plan);
+	assert(plan.action == DOCK_ACT_FOCUS_WIN && plan.target_win_id == 12);
+	/* Running & focused with 1 window -> toggle minimize */
+	dock_entry_t single = entries[2];
+	single.focused = true;
+	single.focused_win_id = 21;
+	dock_decide_click_action(&single, 3, 1u, &plan);
+	assert(plan.action == DOCK_ACT_MINIMIZE_WIN && plan.target_win_id == 21);
+	/* Middle click on running focused app -> ALWAYS launch new instance */
+	dock_decide_click_action(&entries[0], 1, 2u, &plan);
+	assert(plan.action == DOCK_ACT_LAUNCH);
+
+	/* 5. Right-edge auto-hide overlap detection */
+	/* wl has mpv at x=1230, w=45 (right edge 1275 > 1280-72=1208) on ws=1 -> overlaps! */
+	assert(dock_check_right_edge_overlap(&wl, 1, 0, 0, 1280, 720, 38, 72) == true);
+	/* On ws=2 only foot at x=10, w=600 -> does NOT overlap right edge! */
+	assert(dock_check_right_edge_overlap(&wl, 2, 0, 0, 1280, 720, 38, 72) == false);
+	/* On ws=3 thunar is minimized -> does NOT overlap! */
+	assert(dock_check_right_edge_overlap(&wl, 3, 0, 0, 1280, 720, 38, 72) == false);
+	/* Maximized window always triggers right-edge intellihide */
+	wl.items[1].maximized = true;
+	assert(dock_check_right_edge_overlap(&wl, 2, 0, 0, 1280, 720, 38, 72) == true);
+
+	/* 6. Vertical dock layout, overflow scrolling, and Frost/hicolor icon path resolution */
+	vdock_state_t vd;
+	memset(&vd, 0, sizeof(vd));
+	vd.out_w = 1280;
+	vd.out_h = 720;
+	vd.bar_h = 38;
+	vd.hovered = true;
+	vd.mag_strength = 1.0f;
+	vd.ptr_y = 180.0f;
+	int sh = vdock_desired_surface_height(total, pin_cnt, 720, 38);
+	assert(sh <= 720 - 38 - 24);
+	vdock_layout_t lay;
+	vdock_compute_layout(entries, total, pin_cnt, &vd, VDOCK_SURF_W, sh, 1000ULL, &lay);
+	assert(lay.has_divider == true);
+	assert(lay.pill_x + lay.pill_w == VDOCK_SURF_W - VDOCK_EDGE_MARGIN);
+	/* Magnified icons anchor to right edge of pill and expand strictly LEFTWARD */
+	for (int i = 0; i < total; i++) {
+		float right_edge = lay.slots[i].x + lay.slots[i].size;
+		assert(fabsf(right_edge - (float)(lay.pill_x + lay.pill_w - VDOCK_PAD_RIGHT)) < 1.5f);
+	}
+
+	/* Verify Frost/hicolor icon path finder resolves real PNGs on Curve Linux */
+	char ipath[512];
+	assert(dock_icon_find_path("preferences-system", "settings", ipath, sizeof(ipath)) == true);
+	assert(strstr(ipath, ".png") != NULL);
+
+	/* 7. Live mode IPC & context menu switch in vertical mode */
+	char tmpdir[] = "/tmp/curve-shell-w35-XXXXXX";
+	assert(mkdtemp(tmpdir) != NULL);
+	char conf[300];
+	snprintf(conf, sizeof(conf), "%s/dock.conf", tmpdir);
+	setenv("CURVE_DOCK_CONF", conf, 1);
+
+	shell_state_t st;
+	shell_state_init(&st);
+	char reply[256];
+	bool quit = false;
+	shell_handle_ipc_command(&st, "dock-mode vertical\n", reply, sizeof(reply), &quit);
+	assert(st.dock_mode == DOCK_MODE_VERTICAL);
+	assert(strstr(reply, "mode=vertical") != NULL);
+	shell_handle_ipc_command(&st, "dock-mode cycle\n", reply, sizeof(reply), &quit);
+	assert(st.dock_mode == DOCK_MODE_OFF);
+	shell_handle_ipc_command(&st, "dock-mode cycle\n", reply, sizeof(reply), &quit);
+	assert(st.dock_mode == DOCK_MODE_CORNER);
+
+	shell_state_fini(&st);
+	unsetenv("CURVE_DOCK_CONF");
+	unlink(conf);
+	rmdir(tmpdir);
+	printf("PASS: test_wave35_3mode_vertical_and_smart_dock\n");
+}
+
 int main(void)
 {
 	test_calendar_math();
@@ -1261,6 +1436,7 @@ int main(void)
 	test_dock_dot_tracking_math_and_idle_redraw();
 	test_app_menu_pin_and_dock_context_menu();
 	test_dock_revolver_fixed_size_and_cyclic_scroll();
-	printf("ALL CURVE-SHELL 0.2.6 UNIT TESTS PASSED\n");
+	test_wave35_3mode_vertical_and_smart_dock();
+	printf("ALL CURVE-SHELL 0.2.7 UNIT TESTS PASSED\n");
 	return 0;
 }

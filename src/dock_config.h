@@ -10,11 +10,25 @@
 
 #define DOCK_MAX_PINNED 64
 
+typedef enum dock_mode {
+	DOCK_MODE_CORNER   = 0,
+	DOCK_MODE_VERTICAL = 1,
+	DOCK_MODE_OFF      = 2,
+} dock_mode_t;
+
 typedef struct dock_config {
-	bool dock_hidden;
+	dock_mode_t dock_mode;
+	dock_mode_t last_active_mode; /* remembers Corner vs Vertical across Off toggle */
+	bool dock_hidden;             /* always synchronized: dock_mode == DOCK_MODE_OFF */
 	char pinned[DOCK_MAX_PINNED][64];
 	int  pinned_count;
 } dock_config_t;
+
+const char *dock_mode_name(dock_mode_t mode);
+const char *dock_mode_label(dock_mode_t mode);
+bool        dock_mode_parse(const char *str, dock_mode_t *out);
+dock_mode_t dock_mode_next(dock_mode_t mode);
+void        dock_config_set_mode(dock_config_t *cfg, dock_mode_t mode);
 
 typedef struct dock_resolved_item {
 	char id[64];

@@ -38,6 +38,10 @@ void ui_clear_rect(ui_surface_t *s, int x, int y, int w, int h);
 void ui_fill_rect(ui_surface_t *s, int x, int y, int w, int h, uint32_t argb);
 void ui_blit_round_rgb(ui_surface_t *s, int x, int y, int w, int h, float r,
                        const uint32_t *src_rgb, int src_w, int src_h);
+/* Bilinear premultiplied ARGB32 icon blit with opacity (0..1) and optional vertical clip */
+void ui_blit_rgba_scaled(ui_surface_t *s, int dx, int dy, int dw, int dh,
+                         const uint32_t *src_premul, int src_w, int src_h,
+                         float opacity, int clip_y0, int clip_y1);
 void ui_fill_round_rect(ui_surface_t *s, float x, float y, float w, float h,
                         float r, uint32_t argb);
 void ui_stroke_round_rect(ui_surface_t *s, float x, float y, float w, float h,

@@ -197,6 +197,85 @@ void ui_clear_rect(ui_surface_t *s, int x, int y, int w, int h)
 	}
 }
 
+void ui_blit_rgba_scaled(ui_surface_t *s, int dx, int dy, int dw, int dh,
+                         const uint32_t *src_premul, int src_w, int src_h,
+                         float opacity, int clip_y0, int clip_y1)
+{
+	if (!s || !s->pixels || !src_premul || dw <= 0 || dh <= 0 || src_w <= 0 || src_h <= 0)
+		return;
+	if (opacity <= 0.001f) return;
+	if (opacity > 1.0f) opacity = 1.0f;
+
+	int x0 = dx < 0 ? 0 : dx;
+	int y0 = dy < 0 ? 0 : dy;
+	int x1 = (dx + dw) > s->width ? s->width : (dx + dw);
+	int y1 = (dy + dh) > s->height ? s->height : (dy + dh);
+	if (clip_y0 > y0) y0 = clip_y0;
+	if (clip_y1 > 0 && clip_y1 < y1) y1 = clip_y1;
+	if (x0 >= x1 || y0 >= y1) return;
+
+	float sx_step = (float)src_w / (float)dw;
+	float sy_step = (float)src_h / (float)dh;
+
+	for (int py = y0; py < y1; py++) {
+		float fy = ((float)(py - dy) + 0.5f) * sy_step - 0.5f;
+		int iy0 = (int)floorf(fy);
+		float wy = fy - (float)iy0;
+		int iy1 = iy0 + 1;
+		if (iy0 < 0) iy0 = 0;
+		if (iy0 >= src_h) iy0 = src_h - 1;
+		if (iy1 < 0) iy1 = 0;
+		if (iy1 >= src_h) iy1 = src_h - 1;
+
+		const uint32_t *r0 = src_premul + (size_t)iy0 * (size_t)src_w;
+		const uint32_t *r1 = src_premul + (size_t)iy1 * (size_t)src_w;
+		uint32_t *drow = s->pixels + (size_t)py * (size_t)s->width;
+
+		for (int px = x0; px < x1; px++) {
+			float fx = ((float)(px - dx) + 0.5f) * sx_step - 0.5f;
+			int ix0 = (int)floorf(fx);
+			float wx = fx - (float)ix0;
+			int ix1 = ix0 + 1;
+			if (ix0 < 0) ix0 = 0;
+			if (ix0 >= src_w) ix0 = src_w - 1;
+			if (ix1 < 0) ix1 = 0;
+			if (ix1 >= src_w) ix1 = src_w - 1;
+
+			uint32_t p00 = r0[ix0], p10 = r0[ix1];
+			uint32_t p01 = r1[ix0], p11 = r1[ix1];
+
+			float w00 = (1.0f - wx) * (1.0f - wy);
+			float w10 = wx * (1.0f - wy);
+			float w01 = (1.0f - wx) * wy;
+			float w11 = wx * wy;
+
+			float sa = (((p00 >> 24) & 0xFFu) * w00 + ((p10 >> 24) & 0xFFu) * w10 +
+			            ((p01 >> 24) & 0xFFu) * w01 + ((p11 >> 24) & 0xFFu) * w11) * opacity;
+			if (sa < 0.5f) continue;
+
+			float sr = (((p00 >> 16) & 0xFFu) * w00 + ((p10 >> 16) & 0xFFu) * w10 +
+			            ((p01 >> 16) & 0xFFu) * w01 + ((p11 >> 16) & 0xFFu) * w11) * opacity;
+			float sg = (((p00 >> 8) & 0xFFu) * w00 + ((p10 >> 8) & 0xFFu) * w10 +
+			            ((p01 >> 8) & 0xFFu) * w01 + ((p11 >> 8) & 0xFFu) * w11) * opacity;
+			float sb = ((p00 & 0xFFu) * w00 + (p10 & 0xFFu) * w10 +
+			            (p01 & 0xFFu) * w01 + (p11 & 0xFFu) * w11) * opacity;
+
+			uint32_t d = drow[px];
+			float inv = 1.0f - (sa / 255.0f);
+			if (inv < 0.0f) inv = 0.0f;
+			uint32_t oa = (uint32_t)(sa + (float)((d >> 24) & 0xFFu) * inv + 0.5f);
+			uint32_t or_ = (uint32_t)(sr + (float)((d >> 16) & 0xFFu) * inv + 0.5f);
+			uint32_t og = (uint32_t)(sg + (float)((d >> 8) & 0xFFu) * inv + 0.5f);
+			uint32_t ob = (uint32_t)(sb + (float)(d & 0xFFu) * inv + 0.5f);
+			if (oa > 255u) oa = 255u;
+			if (or_ > 255u) or_ = 255u;
+			if (og > 255u) og = 255u;
+			if (ob > 255u) ob = 255u;
+			drow[px] = (oa << 24) | (or_ << 16) | (og << 8) | ob;
+		}
+	}
+}
+
 void ui_fill_rect(ui_surface_t *s, int x, int y, int w, int h, uint32_t argb)
 {
 	if (!s || !s->pixels || w <= 0 || h <= 0) return;

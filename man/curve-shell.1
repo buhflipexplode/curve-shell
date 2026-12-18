@@ -15,6 +15,7 @@
 .Op Fl -wallpaper
 .Op Fl -notifications
 .Op Fl -dock
+.Op Fl -dock-mode Ar corner | vertical | off | cycle
 .Op Fl -dock-pin Ar app
 .Op Fl -dock-unpin Ar app
 .Op Fl -dock-list
@@ -109,8 +110,18 @@ with live search filtering, image thumbnails, and immediate live wallpaper
 switching via
 .Xr curvewm-ctl 1 .
 .It Fl -dock
-Run only the bottom-right Quadrant-2 quarter-circle corner dock with subtle
-cursor-tracking coral dot and fixed-size scrollable revolver-magazine radial fan.
+Run only the Curve dock (bottom-right Corner revolver dock or right-edge Vertical
+dock per
+.Pa ~/.config/curve/dock.conf ) .
+.It Fl -dock-mode Ar corner | vertical | off | cycle
+Persistently set or cycle the dock mode between
+.Cm corner ,
+.Cm vertical ,
+and
+.Cm off
+in
+.Pa ~/.config/curve/dock.conf
+and notify the running daemon immediately.
 .It Fl -dock-pin Ar app
 Pin
 .Ar app

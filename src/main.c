@@ -19,7 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define CURVE_SHELL_VERSION "0.2.6"
+#define CURVE_SHELL_VERSION "0.2.7"
 
 static void usage(FILE *out)
 {
@@ -36,7 +36,8 @@ static void usage(FILE *out)
 		"  --quick-settings        Toggle or show Quick Settings / Control Center\n"
 		"  --wallpaper             Toggle or show Wallpaper Picker popover\n"
 		"  --notifications         Toggle or show Notification Center popover\n"
-		"  --dock                  Run standalone bottom-right radial corner dock\n"
+		"  --dock                  Run standalone dock (Corner or Vertical per dock.conf)\n"
+		"  --dock-mode <mode>      Set dock mode (corner|vertical|off|cycle) in ~/.config/curve/dock.conf\n"
 		"  --dock-pin <app>        Pin an application to ~/.config/curve/dock.conf and refresh dock\n"
 		"  --dock-unpin <app>      Unpin an application from ~/.config/curve/dock.conf and refresh dock\n"
 		"  --dock-list             Print dock visibility and pinned apps from ~/.config/curve/dock.conf\n"
@@ -107,9 +108,12 @@ static bool render_single_card_png(shell_state_t *st, const ui_fonts_t *fonts,
 static bool render_dock_png(shell_state_t *st, const ui_fonts_t *fonts,
                             bool expanded, const char *path)
 {
+	st->dock_mode = DOCK_MODE_CORNER;
+	st->dock_cfg.dock_mode = DOCK_MODE_CORNER;
+	st->dock_cfg.dock_hidden = false;
 	st->dock_expanded = expanded;
 	st->dock_hidden = false;
-	if (!st->dock_ctx_open)
+	if (!st->dock_ctx.open)
 		st->dock_hover_idx = expanded ? dock_item_for_slot(st, 0) : -1;
 	int sz = expanded ? DOCK_EXPANDED_SIZE : DOCK_COLLAPSED_SIZE;
 	int pad = expanded ? 28 : 90;
@@ -130,6 +134,91 @@ static bool render_dock_png(shell_state_t *st, const ui_fonts_t *fonts,
 			ui_surface_fini(&sub);
 		}
 		free(subpix);
+		ok = ui_surface_write_png(&s, path);
+		ui_surface_fini(&s);
+	}
+	free(pix);
+	return ok;
+}
+
+static bool render_vdock_png(shell_state_t *st, const ui_fonts_t *fonts,
+                             const char *title_label, const char *path)
+{
+	int W = 380, H = 560;
+	uint32_t *pix = calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+	if (!pix) return false;
+
+	ui_surface_t s;
+	bool ok = false;
+	if (ui_surface_init(&s, pix, W, H)) {
+		paint_scenic_backdrop(&s);
+		/* 38px top bar preview so we verify zero top-bar collision */
+		ui_fill_rect(&s, 0, 0, W, 38, 0xFF181416u);
+		ui_fill_rect(&s, 0, 37, W, 1, 0xFF32282Bu);
+		if (fonts && fonts->icon)
+			ui_draw_glyph_centered(&s, fonts->icon, 20.0f, 19.0f, 0xFFEA8383u, PB_CURVE_LINUX);
+		if (title_label && fonts && fonts->sans_bold)
+			ui_draw_text(&s, fonts->sans_bold, 34, 24, 0xFFF5ECEEu, title_label);
+
+		st->vdock.out_w = W;
+		st->vdock.out_h = H;
+		st->vdock.bar_h = 38;
+		int sw = VDOCK_SURF_W;
+		int sh = vdock_desired_surface_height(st->dock_entry_count, st->dock_pinned_count, H, 38);
+		int dy = 38 + 8 + ((H - 38 - 16) - sh) / 2;
+		uint32_t *subpix = calloc((size_t)sw * (size_t)sh, sizeof(uint32_t));
+		ui_surface_t sub;
+		if (subpix && ui_surface_init(&sub, subpix, sw, sh)) {
+			vdock_render(st, &sub, fonts);
+			pixman_image_composite32(PIXMAN_OP_OVER, sub.img, NULL, s.img,
+			                         0, 0, 0, 0, W - sw, dy, sw, sh);
+			ui_surface_fini(&sub);
+		}
+		free(subpix);
+		ok = ui_surface_write_png(&s, path);
+		ui_surface_fini(&s);
+	}
+	free(pix);
+	return ok;
+}
+
+/* Render 3-panel Quick Settings proof demonstrating all 3 Dock modes (Corner / Vertical / Off)
+ * alongside Auto-Tile so the unified 3-mode cycle tile styling is unmistakable. */
+static bool render_qs_3mode_proof(shell_state_t *st, const ui_fonts_t *fonts, const char *path)
+{
+	st->active_view = VIEW_QUICK_SETTINGS;
+	st->qs_expand = QS_EXPAND_NONE;
+	st->qs_scroll = 0;
+	st->hover_id = -1;
+	int cx, cy, cw, ch;
+	view_card_rect(st, 1280, 720, &cx, &cy, &cw, &ch);
+	int pad = 16;
+	int gap = 14;
+	int W = pad * 2 + cw * 3 + gap * 2;
+	int H = pad * 2 + ch + 26;
+	uint32_t *pix = calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+	if (!pix) return false;
+
+	ui_surface_t s;
+	bool ok = false;
+	if (ui_surface_init(&s, pix, W, H)) {
+		ui_clear(&s, 0xFF232B35u);
+		static const dock_mode_t MODES[3] = { DOCK_MODE_CORNER, DOCK_MODE_VERTICAL, DOCK_MODE_OFF };
+		static const char *HDRS[3] = {
+			"1. Dock: Corner (Active)",
+			"2. Dock: Vertical (Active)",
+			"3. Dock: Off (Muted)"
+		};
+		for (int i = 0; i < 3; i++) {
+			int px = pad + i * (cw + gap);
+			int py = pad + 24;
+			if (fonts && fonts->sans_bold)
+				ui_draw_text(&s, fonts->sans_bold, px + 6, pad + 14, 0xFFF5ECEEu, HDRS[i]);
+			dock_config_set_mode(&st->dock_cfg, MODES[i]);
+			st->dock_mode = MODES[i];
+			st->dock_hidden = (MODES[i] == DOCK_MODE_OFF);
+			view_render_popover(st, &s, fonts, px, py);
+		}
 		ok = ui_surface_write_png(&s, path);
 		ui_surface_fini(&s);
 	}
@@ -418,9 +507,18 @@ static int run_render_proofs(const char *dir)
 	snprintf(path, sizeof(path), "%s/quick-settings-dock-toggle.png", dir);
 	st.qs_expand = QS_EXPAND_NONE;
 	st.qs_scroll = 0;
-	st.hover_id = 251; /* highlight Corner Dock toggle row */
+	st.dock_mode = DOCK_MODE_VERTICAL;
+	st.dock_hidden = false;
+	st.hover_id = 251; /* highlight 3-mode Dock cycle tile */
 	ok &= render_single_card_png(&st, &fonts, VIEW_QUICK_SETTINGS, path);
 	st.hover_id = -1;
+
+	/* Wave 35 Quick Settings 3-mode Dock cycle tile proof (Corner / Vertical / Off) */
+	snprintf(path, sizeof(path), "%s/quick-settings-dock-3mode.png", dir);
+	ok &= render_qs_3mode_proof(&st, &fonts, path);
+	dock_config_set_mode(&st.dock_cfg, DOCK_MODE_CORNER);
+	st.dock_mode = DOCK_MODE_CORNER;
+	st.dock_hidden = false;
 
 	snprintf(path, sizeof(path), "%s/quick-settings-expanded.png", dir);
 	st.qs_expand = QS_EXPAND_OUTPUT;
@@ -480,11 +578,86 @@ static int run_render_proofs(const char *dir)
 	snprintf(path, sizeof(path), "%s/dock-dot-top.png", dir);
 	ok &= render_dock_dot_proof(&st, &fonts, 1280.0f, 0.0f, "Cursor Top-Right", path);
 
+	/* Wave 35 Unified Smart Running-App + Right-Edge Vertical Dock + Corner Revolver Proofs */
+	{
+		dock_config_defaults(&st.dock_cfg);
+		memset(&st.wm_wins, 0, sizeof(st.wm_wins));
+		/* Seed realistic running windows: focused foot (2 windows), background firefox,
+		 * plus 2 running UNPINNED apps (htop & mpv) to show divider + running coral dots! */
+		st.wm_wins.count = 5;
+		st.wm_wins.items[0] = (wm_window_t){ .id = 101, .ws = 1, .focused = true,  .x = 12, .y = 46, .w = 600, .h = 600, .app_id = "foot",    .title = "oksh - ~/lfs" };
+		st.wm_wins.items[1] = (wm_window_t){ .id = 102, .ws = 2, .focused = false, .x = 12, .y = 46, .w = 600, .h = 600, .app_id = "foot",    .title = "bmake check" };
+		st.wm_wins.items[2] = (wm_window_t){ .id = 103, .ws = 1, .focused = false, .x = 620,.y = 46, .w = 500, .h = 600, .app_id = "firefox", .title = "Curve Linux" };
+		st.wm_wins.items[3] = (wm_window_t){ .id = 104, .ws = 3, .focused = false, .x = 12, .y = 46, .w = 600, .h = 600, .app_id = "htop",    .title = "htop" };
+		st.wm_wins.items[4] = (wm_window_t){ .id = 105, .ws = 2, .focused = false, .x = 12, .y = 46, .w = 600, .h = 600, .app_id = "mpv",     .title = "demo.mkv" };
+		snprintf(st.wm.focused_app, sizeof(st.wm.focused_app), "foot");
+		snprintf(st.wm.apps_running, sizeof(st.wm.apps_running), "foot,firefox,htop,mpv");
+		dock_rebuild_entries(&st);
+
+		/* 1. Right-Edge Vertical Dock Idle (Frost icons + divider + focused pill dot + running dots) */
+		st.dock_mode = DOCK_MODE_VERTICAL;
+		st.dock_hidden = false;
+		st.dock_ctx.open = false;
+		st.vdock.slide = 0.0f;
+		st.vdock.hovered = false;
+		st.vdock.mag_strength = 0.0f;
+		st.vdock.hover_idx = -1;
+		st.vdock.hover_since_ms = 0;
+		st.vdock.scroll_px = 0;
+		snprintf(path, sizeof(path), "%s/vertical-dock-idle.png", dir);
+		ok &= render_vdock_png(&st, &fonts, "Vertical Dock — Idle (Frost + Running Dots)", path);
+
+		/* 2. Right-Edge Vertical Dock Parabolic Hover Magnification + Floating Tooltip Pill */
+		{
+			int sh = vdock_desired_surface_height(st.dock_entry_count, st.dock_pinned_count, 560, 38);
+			vdock_layout_t lay;
+			vdock_compute_layout(st.dock_entries, st.dock_entry_count, st.dock_pinned_count,
+			                     &st.vdock, VDOCK_SURF_W, sh, shell_now_ms(), &lay);
+			st.vdock.hovered = true;
+			st.vdock.mag_strength = 1.0f;
+			st.vdock.hover_idx = 1; /* Firefox */
+			st.vdock.hover_since_ms = 0; /* show tooltip immediately */
+			st.vdock.ptr_y = lay.slots[1].cy;
+			snprintf(path, sizeof(path), "%s/vertical-dock-hover-mag.png", dir);
+			ok &= render_vdock_png(&st, &fonts, "Vertical Dock — Parabolic Hover Wave + Tooltip", path);
+		}
+
+		/* 3. Right-Edge Vertical Dock Right-Click Context Menu */
+		{
+			int sh = vdock_desired_surface_height(st.dock_entry_count, st.dock_pinned_count, 560, 38);
+			st.vdock.hovered = false;
+			st.vdock.mag_strength = 0.0f;
+			st.vdock.hover_idx = -1;
+			vdock_layout_t lay;
+			vdock_compute_layout(st.dock_entries, st.dock_entry_count, st.dock_pinned_count,
+			                     &st.vdock, VDOCK_SURF_W, sh, shell_now_ms(), &lay);
+			dock_build_ctx_menu(&st.dock_ctx, &st.dock_entries[0], 0, st.dock_pinned_count,
+			                    DOCK_MODE_VERTICAL, (int)lay.slots[0].x, (int)lay.slots[0].cy,
+			                    VDOCK_SURF_W, sh);
+			st.dock_ctx.hover_row = 2; /* Highlight Close Window row */
+			snprintf(path, sizeof(path), "%s/vertical-dock-context-menu.png", dir);
+			ok &= render_vdock_png(&st, &fonts, "Vertical Dock — Matte-Dark Context Menu", path);
+			st.dock_ctx.open = false;
+		}
+
+		/* 4. Corner Revolver Dock with Frost icons, running coral dots (focused + bg), hover pop + tooltip */
+		st.dock_mode = DOCK_MODE_CORNER;
+		st.dock_hidden = false;
+		st.dock_expanded = true;
+		st.dock_scroll = 0;
+		st.dock_hover_idx = 0; /* Hover focused foot (2 windows) -> shows "Terminal (2)" + pop */
+		st.dock_ctx.open = false;
+		snprintf(path, sizeof(path), "%s/corner-revolver-running-dots.png", dir);
+		ok &= render_dock_png(&st, &fonts, true, path);
+	}
+
 	/* Wave 34 Fixed-Size Revolver-Magazine Scrollable Radial Dock Proofs */
+	memset(&st.wm_wins, 0, sizeof(st.wm_wins));
 	dock_config_defaults(&st.dock_cfg);
-	st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+	dock_rebuild_entries(&st);
 	st.dock_scroll = 0;
 	st.dock_orbit = 0.0f;
+	st.dock_ctx.open = false;
 	st.dock_ctx_open = false;
 	snprintf(path, sizeof(path), "%s/revolver-dock-5pins.png", dir);
 	ok &= render_dock_png(&st, &fonts, true, path);
@@ -497,7 +670,7 @@ static int run_render_proofs(const char *dir)
 		};
 		for (int i = 0; i < 9; i++)
 			dock_config_pin(&st.dock_cfg, EXTRA_PINS[i]);
-		st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+		dock_rebuild_entries(&st);
 		st.dock_scroll = 0;
 		st.dock_orbit = 0.0f;
 		snprintf(path, sizeof(path), "%s/revolver-dock-14pins-pos0.png", dir);
@@ -512,16 +685,16 @@ static int run_render_proofs(const char *dir)
 	/* Custom pinned dock (6 apps + compact right-click Matte-Dark context menu) */
 	dock_config_defaults(&st.dock_cfg);
 	dock_config_pin(&st.dock_cfg, "htop");
-	st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+	dock_rebuild_entries(&st);
 	st.dock_scroll = 0;
 	st.dock_orbit = 0.0f;
+	dock_build_ctx_menu(&st.dock_ctx, &st.dock_entries[2], 2, st.dock_pinned_count,
+	                    DOCK_MODE_CORNER, 80, 80, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE);
+	st.dock_ctx.hover_row = 3;
 	st.dock_ctx_open = true;
-	st.dock_ctx_item_idx = 2;
-	st.dock_ctx_x = 12;
-	st.dock_ctx_y = 14;
-	st.dock_ctx_hover = 2;
 	snprintf(path, sizeof(path), "%s/dock-expanded-custom.png", dir);
 	ok &= render_dock_png(&st, &fonts, true, path);
+	st.dock_ctx.open = false;
 	st.dock_ctx_open = false;
 	st.dock_ctx_item_idx = -1;
 	st.dock_ctx_hover = -1;
@@ -547,7 +720,7 @@ static int run_render_proofs(const char *dir)
 			ui_fill_rect(&s, 0, 0, W, 38, 0xFF181416u);
 			ui_fill_rect(&s, 0, 37, W, 1, 0xFF32282Bu);
 			ui_draw_glyph_centered(&s, fonts.icon, 24.0f, 19.0f, 0xFFEA8383u, PB_CURVE_LINUX);
-			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.6 Visual Proof (Fixed-Size Revolver Radial Dock + Custom Pins + Hide Toggle)");
+			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.7 Visual Proof (3-Mode Dock: Corner Revolver / Right-Edge Vertical / Off)");
 
 			st.active_view = VIEW_APP_MENU;
 			view_card_rect(&st, W, H, NULL, NULL, NULL, NULL);
@@ -619,6 +792,7 @@ int main(int argc, char **argv)
 	bool dock_hide = false;
 	bool dock_show = false;
 	bool dock_toggle = false;
+	const char *dock_mode_arg = NULL;
 	const char *dock_pin_arg = NULL;
 	const char *dock_unpin_arg = NULL;
 	bool theme_override = false;
@@ -653,6 +827,7 @@ int main(int argc, char **argv)
 		{ "dock-hide",        no_argument,       NULL, 22 },
 		{ "dock-show",        no_argument,       NULL, 23 },
 		{ "dock-toggle",      no_argument,       NULL, 24 },
+		{ "dock-mode",        required_argument, NULL, 25 },
 		{ "version",          no_argument,       NULL, 'v' },
 		{ "help",             no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
@@ -704,6 +879,7 @@ int main(int argc, char **argv)
 		case 22: dock_hide = true; break;
 		case 23: dock_show = true; break;
 		case 24: dock_toggle = true; break;
+		case 25: dock_mode_arg = optarg; break;
 		case 'v':
 			printf("curve-shell %s\n", CURVE_SHELL_VERSION);
 			return 0;
@@ -727,7 +903,7 @@ int main(int argc, char **argv)
 		return ok ? 0 : 1;
 	}
 
-	if (dock_list || dock_pin_arg || dock_unpin_arg || dock_hide || dock_show || dock_toggle) {
+	if (dock_list || dock_pin_arg || dock_unpin_arg || dock_hide || dock_show || dock_toggle || dock_mode_arg) {
 		desktop_app_list_t apps;
 		desktop_apps_load(&apps);
 		dock_config_t cfg;
@@ -758,14 +934,36 @@ int main(int argc, char **argv)
 			if (dock_config_unpin(&cfg, norm))
 				changed = true;
 		}
-		if (dock_hide) {
-			cfg.dock_hidden = true;
+		if (dock_mode_arg) {
+			if (strcmp(dock_mode_arg, "cycle") == 0) {
+				dock_config_set_mode(&cfg, dock_mode_next(cfg.dock_mode));
+				changed = true;
+			} else {
+				dock_mode_t m = DOCK_MODE_CORNER;
+				if (!dock_mode_parse(dock_mode_arg, &m)) {
+					fprintf(stderr, "curve-shell: invalid --dock-mode '%s' (expected corner|vertical|off|cycle)\n",
+					        dock_mode_arg);
+					return 1;
+				}
+				dock_config_set_mode(&cfg, m);
+				changed = true;
+			}
+		} else if (dock_hide) {
+			dock_config_set_mode(&cfg, DOCK_MODE_OFF);
 			changed = true;
 		} else if (dock_show) {
-			cfg.dock_hidden = false;
+			dock_mode_t restore = (cfg.last_active_mode == DOCK_MODE_VERTICAL)
+			                          ? DOCK_MODE_VERTICAL : DOCK_MODE_CORNER;
+			dock_config_set_mode(&cfg, restore);
 			changed = true;
 		} else if (dock_toggle) {
-			cfg.dock_hidden = !cfg.dock_hidden;
+			if (cfg.dock_mode == DOCK_MODE_OFF) {
+				dock_mode_t restore = (cfg.last_active_mode == DOCK_MODE_VERTICAL)
+				                          ? DOCK_MODE_VERTICAL : DOCK_MODE_CORNER;
+				dock_config_set_mode(&cfg, restore);
+			} else {
+				dock_config_set_mode(&cfg, DOCK_MODE_OFF);
+			}
 			changed = true;
 		}
 
@@ -781,6 +979,7 @@ int main(int argc, char **argv)
 		if (dock_list) {
 			dock_resolved_item_t items[DOCK_MAX_PINNED];
 			int n = dock_resolve_items(&cfg, &apps, items, DOCK_MAX_PINNED);
+			printf("dock_mode=%s\n", dock_mode_name(cfg.dock_mode));
 			printf("dock_hidden=%d\n", cfg.dock_hidden ? 1 : 0);
 			for (int i = 0; i < n; i++) {
 				printf("%d. %s (%s)\n", i + 1, items[i].id, items[i].label);

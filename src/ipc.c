@@ -293,6 +293,98 @@ bool ipc_wm_get_status(wm_status_t *st)
 	return true;
 }
 
+void ipc_wm_windows_parse(const char *kv_text, wm_window_list_t *out)
+{
+	if (!out) return;
+	memset(out, 0, sizeof(*out));
+	if (!kv_text || !*kv_text) return;
+
+	const char *p = kv_text;
+	while (*p && out->count < WM_MAX_WINDOWS) {
+		const char *nl = strchr(p, '\n');
+		size_t len = nl ? (size_t)(nl - p) : strlen(p);
+		if (len > 0 && p[len - 1] == '\r') len--;
+		if (len == 3 && memcmp(p, "END", 3) == 0) break;
+
+		if (len > 0 && strncmp(p, "id=", 3) == 0) {
+			char line[512];
+			if (len >= sizeof(line)) len = sizeof(line) - 1;
+			memcpy(line, p, len);
+			line[len] = '\0';
+
+			wm_window_t w;
+			memset(&w, 0, sizeof(w));
+			unsigned long long wid = 0;
+			int foc = 0, min = 0, max = 0, fs = 0, flt = 0;
+			char app[64] = "";
+			int matched = sscanf(line,
+				"id=%llu ws=%d focused=%d minimized=%d maximized=%d fullscreen=%d "
+				"floating=%d x=%d y=%d w=%d h=%d app=%63s",
+				&wid, &w.ws, &foc, &min, &max, &fs, &flt,
+				&w.x, &w.y, &w.w, &w.h, app);
+			if (matched >= 11) {
+				w.id = (uint64_t)wid;
+				w.focused = (foc != 0);
+				w.minimized = (min != 0);
+				w.maximized = (max != 0);
+				w.fullscreen = (fs != 0);
+				w.floating = (flt != 0);
+				safe_copy(w.app_id, sizeof(w.app_id), app);
+				const char *tp = strstr(line, " title=");
+				if (tp) safe_copy(w.title, sizeof(w.title), tp + 7);
+				out->items[out->count++] = w;
+			}
+		}
+
+		if (!nl) break;
+		p = nl + 1;
+	}
+}
+
+bool ipc_wm_list_windows(wm_window_list_t *out)
+{
+	if (!out) return false;
+	memset(out, 0, sizeof(*out));
+	char sock[256];
+	char buf[16384];
+	if (!ipc_find_wm_socket(sock, sizeof(sock)))
+		return false;
+	if (!unix_exchange(sock, "list-windows", buf, sizeof(buf), true))
+		return false;
+	ipc_wm_windows_parse(buf, out);
+	return true;
+}
+
+bool ipc_wm_focus_window(uint64_t id)
+{
+	if (id == 0) return false;
+	char cmd[64];
+	snprintf(cmd, sizeof(cmd), "focus-window %llu", (unsigned long long)id);
+	if (ipc_wm_send_cmd(cmd, NULL, 0))
+		return true;
+	snprintf(cmd, sizeof(cmd), "focus id %llu", (unsigned long long)id);
+	return ipc_wm_send_cmd(cmd, NULL, 0);
+}
+
+bool ipc_wm_minimize_window(uint64_t id, const char *mode)
+{
+	if (id == 0) return false;
+	char cmd[64];
+	if (mode && *mode)
+		snprintf(cmd, sizeof(cmd), "minimize-window %llu %s", (unsigned long long)id, mode);
+	else
+		snprintf(cmd, sizeof(cmd), "minimize-window %llu", (unsigned long long)id);
+	return ipc_wm_send_cmd(cmd, NULL, 0);
+}
+
+bool ipc_wm_close_window(uint64_t id)
+{
+	if (id == 0) return false;
+	char cmd[64];
+	snprintf(cmd, sizeof(cmd), "close-window %llu", (unsigned long long)id);
+	return ipc_wm_send_cmd(cmd, NULL, 0);
+}
+
 bool ipc_wm_parse_cursor_pos(const char *reply, int *out_x, int *out_y,
                              int *out_ox, int *out_oy, int *out_ow, int *out_oh)
 {

@@ -88,18 +88,21 @@ typedef struct wl_ctx {
 	bool pop_configured;
 	int card_x, card_y, card_w, card_h;
 
-	/* Radial corner dock surface (triple-buffered SHM ring) */
+	/* Unified 3-Mode Dock surface (triple-buffered SHM ring) */
 	struct wl_surface *dock_surface;
 	struct zwlr_layer_surface_v1 *dock_layer;
 	struct wl_output *dock_bound_output;
+	dock_mode_t dock_surface_mode;
 	wl_shm_buf_t dock_bufs[WL_BUF_RING_SIZE];
 	int dock_w;
 	int dock_h;
 	bool dock_configured;
-	int dock_region_mode; /* 0=unset, 1=collapsed, 2=expanded */
+	int dock_region_mode; /* 0=unset, 1=corner-col, 2=corner-exp, 3=vert-tuck, 4=vert-idle, 5=vert-hov, 6=vert-ctx */
 	bool dock_region_ctx_open;
 	int dock_region_ctx_x;
 	int dock_region_ctx_y;
+	int dock_region_pill_y;
+	int dock_region_pill_h;
 
 	/* Pointer & keyboard focus tracking */
 	struct wl_surface *ptr_surface;
@@ -463,14 +466,99 @@ static void add_q2_region_bands(struct wl_region *reg, int buf_w, int buf_h, int
 	}
 }
 
+static void get_active_wl_output_geom(wl_ctx_t *ctx, int *out_w, int *out_h)
+{
+	int w = 1280, h = 720;
+	if (ctx->st->wm.has_active_output_geom &&
+	    ctx->st->wm.active_out_w > 0 && ctx->st->wm.active_out_h > 0) {
+		w = ctx->st->wm.active_out_w;
+		h = ctx->st->wm.active_out_h;
+	} else {
+		struct wl_output *target = find_active_wl_output(ctx);
+		for (int i = 0; i < MAX_WL_OUTPUTS; i++) {
+			if (ctx->outputs[i].used && ctx->outputs[i].wl_out == target &&
+			    ctx->outputs[i].width > 0 && ctx->outputs[i].height > 0) {
+				w = ctx->outputs[i].width;
+				h = ctx->outputs[i].height;
+				break;
+			}
+		}
+	}
+	if (out_w) *out_w = w;
+	if (out_h) *out_h = h;
+}
+
 static void dock_update_input_region(wl_ctx_t *ctx)
 {
+	if (!ctx->dock_surface) return;
+
+	if (ctx->st->dock_mode == DOCK_MODE_VERTICAL) {
+		vdock_layout_t lay;
+		vdock_compute_layout(ctx->st->dock_entries, ctx->st->dock_entry_count,
+		                     ctx->st->dock_pinned_count, &ctx->st->vdock,
+		                     ctx->dock_w, ctx->dock_h, shell_now_ms(), &lay);
+		bool tucked = (ctx->st->vdock.slide >= 0.85f && !ctx->st->dock_ctx.open);
+		int want_mode = tucked ? 3 :
+		                (ctx->st->dock_ctx.open ? 6 :
+		                 (ctx->st->vdock.hovered ? 5 : 4));
+		/* Quantize pill_y/pill_h to 8px bands so hover magnification never spams wl_region */
+		int qpy = (lay.pill_y / 8) * 8;
+		int qph = ((lay.pill_h + 7) / 8) * 8;
+		if (ctx->dock_region_mode == want_mode &&
+		    ctx->dock_region_ctx_open == ctx->st->dock_ctx.open &&
+		    ctx->dock_region_pill_y == qpy &&
+		    ctx->dock_region_pill_h == qph &&
+		    (!ctx->st->dock_ctx.open ||
+		     (ctx->dock_region_ctx_x == ctx->st->dock_ctx.x &&
+		      ctx->dock_region_ctx_y == ctx->st->dock_ctx.y)))
+			return;
+
+		struct wl_region *reg = wl_compositor_create_region(ctx->compositor);
+		if (!reg) return;
+
+		if (tucked) {
+			/* Precise 4px hot-edge strip flush against right edge so clicks pass through */
+			wl_region_add(reg, ctx->dock_w - VDOCK_HOT_EDGE_W, 0,
+			              VDOCK_HOT_EDGE_W, ctx->dock_h);
+		} else if (ctx->st->dock_ctx.open) {
+			/* Full surface while context menu is open so outside click dismisses cleanly */
+			wl_region_add(reg, 0, 0, ctx->dock_w, ctx->dock_h);
+		} else if (ctx->st->vdock.hovered) {
+			int rx = ctx->dock_w - VDOCK_EDGE_MARGIN - VDOCK_PILL_W - 34;
+			if (rx < 0) rx = 0;
+			int ry = lay.pill_y - 16;
+			int rh = lay.pill_h + 32;
+			if (ry < 0) { rh += ry; ry = 0; }
+			if (ry + rh > ctx->dock_h) rh = ctx->dock_h - ry;
+			wl_region_add(reg, rx, ry, ctx->dock_w - rx, rh);
+		} else {
+			/* Tight vertical pill + right margin; clicks to the left pass straight through */
+			int rx = ctx->dock_w - VDOCK_EDGE_MARGIN - VDOCK_PILL_W - 4;
+			if (rx < 0) rx = 0;
+			int ry = lay.pill_y - 4;
+			int rh = lay.pill_h + 8;
+			if (ry < 0) { rh += ry; ry = 0; }
+			if (ry + rh > ctx->dock_h) rh = ctx->dock_h - ry;
+			wl_region_add(reg, rx, ry, ctx->dock_w - rx, rh);
+		}
+
+		wl_surface_set_input_region(ctx->dock_surface, reg);
+		wl_region_destroy(reg);
+		ctx->dock_region_mode = want_mode;
+		ctx->dock_region_ctx_open = ctx->st->dock_ctx.open;
+		ctx->dock_region_ctx_x = ctx->st->dock_ctx.x;
+		ctx->dock_region_ctx_y = ctx->st->dock_ctx.y;
+		ctx->dock_region_pill_y = qpy;
+		ctx->dock_region_pill_h = qph;
+		return;
+	}
+
 	int want_mode = ctx->st->dock_expanded ? 2 : 1;
-	bool want_ctx = ctx->st->dock_expanded && ctx->st->dock_ctx_open;
+	bool want_ctx = ctx->st->dock_expanded && ctx->st->dock_ctx.open;
 	if (ctx->dock_region_mode == want_mode &&
 	    ctx->dock_region_ctx_open == want_ctx &&
-	    (!want_ctx || (ctx->dock_region_ctx_x == ctx->st->dock_ctx_x &&
-	                   ctx->dock_region_ctx_y == ctx->st->dock_ctx_y)))
+	    (!want_ctx || (ctx->dock_region_ctx_x == ctx->st->dock_ctx.x &&
+	                   ctx->dock_region_ctx_y == ctx->st->dock_ctx.y)))
 		return;
 
 	struct wl_region *reg = wl_compositor_create_region(ctx->compositor);
@@ -483,38 +571,55 @@ static void dock_update_input_region(wl_ctx_t *ctx)
 		/* Banded Q2 quarter-circle fan approximation + optional right-click context menu rect */
 		add_q2_region_bands(reg, ctx->dock_w, ctx->dock_h, (int)DOCK_EXPANDED_RADIUS + 2, 4);
 		if (want_ctx) {
-			wl_region_add(reg, ctx->st->dock_ctx_x, ctx->st->dock_ctx_y,
-			              DOCK_CTX_W, DOCK_CTX_H);
+			wl_region_add(reg, ctx->st->dock_ctx.x, ctx->st->dock_ctx.y,
+			              ctx->st->dock_ctx.w, ctx->st->dock_ctx.h);
 		}
 	}
 	wl_surface_set_input_region(ctx->dock_surface, reg);
 	wl_region_destroy(reg);
 	ctx->dock_region_mode = want_mode;
 	ctx->dock_region_ctx_open = want_ctx;
-	ctx->dock_region_ctx_x = ctx->st->dock_ctx_x;
-	ctx->dock_region_ctx_y = ctx->st->dock_ctx_y;
+	ctx->dock_region_ctx_x = ctx->st->dock_ctx.x;
+	ctx->dock_region_ctx_y = ctx->st->dock_ctx.y;
 }
 
 static void dock_render_wl(wl_ctx_t *ctx)
 {
-	if (ctx->st->dock_hidden) {
+	if (ctx->st->dock_mode == DOCK_MODE_OFF || ctx->st->dock_hidden) {
 		dock_destroy_wl(ctx);
 		ctx->st->want_dock_redraw = false;
 		return;
 	}
 	if (!ctx->dock_surface || !ctx->dock_configured) return;
 
-	int target = ctx->st->dock_expanded ? DOCK_EXPANDED_SIZE : DOCK_COLLAPSED_SIZE;
-	if (ctx->dock_w != target || ctx->dock_h != target) {
+	int target_w = DOCK_COLLAPSED_SIZE;
+	int target_h = DOCK_COLLAPSED_SIZE;
+	if (ctx->st->dock_mode == DOCK_MODE_VERTICAL) {
+		int ow = 1280, oh = 720;
+		get_active_wl_output_geom(ctx, &ow, &oh);
+		int bh = ctx->st->wm.bar_height > 0 ? ctx->st->wm.bar_height : 38;
+		ctx->st->vdock.out_w = ow;
+		ctx->st->vdock.out_h = oh;
+		ctx->st->vdock.bar_h = bh;
+		target_w = VDOCK_SURF_W;
+		target_h = vdock_desired_surface_height(ctx->st->dock_entry_count,
+		                                        ctx->st->dock_pinned_count, oh, bh);
+	} else {
+		target_w = ctx->st->dock_expanded ? DOCK_EXPANDED_SIZE : DOCK_COLLAPSED_SIZE;
+		target_h = target_w;
+	}
+
+	if (ctx->dock_w != target_w || ctx->dock_h != target_h) {
 		ctx->dock_region_mode = 0;
 		if (ctx->layer_shell_ver >= 4) {
+			bool want_kb = (ctx->st->dock_mode == DOCK_MODE_CORNER && ctx->st->dock_expanded) ||
+			               ctx->st->dock_ctx.open;
 			zwlr_layer_surface_v1_set_keyboard_interactivity(
 				ctx->dock_layer,
-				ctx->st->dock_expanded
-					? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
-					: ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+				want_kb ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+				        : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
 		}
-		zwlr_layer_surface_v1_set_size(ctx->dock_layer, (uint32_t)target, (uint32_t)target);
+		zwlr_layer_surface_v1_set_size(ctx->dock_layer, (uint32_t)target_w, (uint32_t)target_h);
 		wl_surface_commit(ctx->dock_surface);
 		return;
 	}
@@ -530,7 +635,7 @@ static void dock_render_wl(wl_ctx_t *ctx)
 		return;
 
 	dock_render(ctx->st, &surf, ctx->fonts);
-	if (!ctx->st->dock_expanded)
+	if (ctx->st->dock_mode == DOCK_MODE_CORNER && !ctx->st->dock_expanded)
 		dock_mark_dot_drawn(ctx->st);
 	ui_surface_fini(&surf);
 
@@ -569,17 +674,34 @@ static const struct zwlr_layer_surface_v1_listener DOCK_LAYER_LISTENER = {
 static void dock_create_wl(wl_ctx_t *ctx)
 {
 	dock_destroy_wl(ctx);
-	if (ctx->st->dock_hidden) return;
+	if (ctx->st->dock_mode == DOCK_MODE_OFF || ctx->st->dock_hidden) return;
 	struct wl_output *target_out = find_active_wl_output(ctx);
 	ctx->dock_bound_output = target_out;
+	ctx->dock_surface_mode = ctx->st->dock_mode;
 	ctx->dock_surface = wl_compositor_create_surface(ctx->compositor);
 	ctx->dock_layer = zwlr_layer_shell_v1_get_layer_surface(
 		ctx->layer_shell, ctx->dock_surface, target_out,
 		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "curve-shell-dock");
-	zwlr_layer_surface_v1_set_anchor(ctx->dock_layer,
-		ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-	zwlr_layer_surface_v1_set_margin(ctx->dock_layer, 0, 0, 0, 0);
-	zwlr_layer_surface_v1_set_size(ctx->dock_layer, DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE);
+
+	if (ctx->st->dock_mode == DOCK_MODE_VERTICAL) {
+		int ow = 1280, oh = 720;
+		get_active_wl_output_geom(ctx, &ow, &oh);
+		int bh = ctx->st->wm.bar_height > 0 ? ctx->st->wm.bar_height : 38;
+		ctx->st->vdock.out_w = ow;
+		ctx->st->vdock.out_h = oh;
+		ctx->st->vdock.bar_h = bh;
+		int sh = vdock_desired_surface_height(ctx->st->dock_entry_count,
+		                                      ctx->st->dock_pinned_count, oh, bh);
+		/* Vertically centered on the RIGHT edge, strictly clearing the 38px top bar */
+		zwlr_layer_surface_v1_set_anchor(ctx->dock_layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+		zwlr_layer_surface_v1_set_margin(ctx->dock_layer, bh + 8, 0, 8, 0);
+		zwlr_layer_surface_v1_set_size(ctx->dock_layer, (uint32_t)VDOCK_SURF_W, (uint32_t)sh);
+	} else {
+		zwlr_layer_surface_v1_set_anchor(ctx->dock_layer,
+			ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+		zwlr_layer_surface_v1_set_margin(ctx->dock_layer, 0, 0, 0, 0);
+		zwlr_layer_surface_v1_set_size(ctx->dock_layer, DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE);
+	}
 	zwlr_layer_surface_v1_set_exclusive_zone(ctx->dock_layer, 0);
 	zwlr_layer_surface_v1_set_keyboard_interactivity(
 		ctx->dock_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
@@ -647,7 +769,8 @@ static void on_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
 	ctx->ptr_y = wl_fixed_to_int(sy);
 
 	if (surface == ctx->dock_surface) {
-		if (!ctx->st->dock_expanded && !ctx->st->dock_hidden) {
+		if (ctx->st->dock_mode == DOCK_MODE_CORNER &&
+		    !ctx->st->dock_expanded && !ctx->st->dock_hidden) {
 			dock_update_cursor_global(ctx->st, (float)ctx->ptr_x, (float)ctx->ptr_y,
 			                          0.0f, 0.0f, (float)ctx->dock_w, (float)ctx->dock_h);
 			dock_dot_step(ctx->st, 0.35f);
@@ -683,7 +806,8 @@ static void on_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time,
 	ctx->ptr_y = wl_fixed_to_int(sy);
 
 	if (ctx->ptr_surface == ctx->dock_surface) {
-		if (!ctx->st->dock_expanded && !ctx->st->dock_hidden) {
+		if (ctx->st->dock_mode == DOCK_MODE_CORNER &&
+		    !ctx->st->dock_expanded && !ctx->st->dock_hidden) {
 			dock_update_cursor_global(ctx->st, (float)ctx->ptr_x, (float)ctx->ptr_y,
 			                          0.0f, 0.0f, (float)ctx->dock_w, (float)ctx->dock_h);
 			dock_dot_step(ctx->st, 0.35f);
@@ -869,9 +993,10 @@ static void on_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
 	                                 mod_alt, mod_ctrl, mod_shift, false, false)) {
 		return;
 	}
-	if (ctx->st->active_view == VIEW_NONE && ctx->st->dock_expanded) {
-		dock_key_event(ctx->st, (uint32_t)sym);
-		return;
+	if (ctx->st->active_view == VIEW_NONE &&
+	    (ctx->st->dock_expanded || ctx->st->dock_mode == DOCK_MODE_VERTICAL)) {
+		if (dock_key_event(ctx->st, (uint32_t)sym))
+			return;
 	}
 	char utf8[16] = "";
 	xkb_state_key_get_utf8(ctx->xkb_state, kc, utf8, sizeof(utf8));
@@ -1021,6 +1146,8 @@ static void drain_wm_sub_wl(wl_ctx_t *ctx)
 				bool has_th = false, th_light = false;
 				if (ipc_wm_parse_json_push(start, &new_ws, &has_th, &th_light)) {
 					shell_on_wm_ws_update(ctx->st, new_ws, has_th, th_light);
+					ipc_wm_get_status(&ctx->st->wm);
+					dock_refresh_windows(ctx->st);
 				}
 				start = nl + 1;
 			}
@@ -1049,8 +1176,16 @@ static void wl_poll_dock_cursor(wl_ctx_t *ctx)
 {
 	if (!(ctx->opts->daemon_mode || ctx->opts->dock_only))
 		return;
-	if (ctx->st->dock_hidden || ctx->st->dock_expanded ||
+	if (ctx->st->dock_mode == DOCK_MODE_OFF || ctx->st->dock_hidden ||
 	    !ctx->dock_surface || !ctx->dock_configured)
+		return;
+
+	if (ctx->st->dock_mode == DOCK_MODE_VERTICAL) {
+		vdock_tick(ctx->st, shell_now_ms());
+		return;
+	}
+
+	if (ctx->st->dock_expanded)
 		return;
 
 	uint64_t now = shell_now_ms();
@@ -1227,12 +1362,12 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 		}
 
 		if (opts->daemon_mode || opts->dock_only) {
-			if (st->dock_hidden) {
+			if (st->dock_mode == DOCK_MODE_OFF || st->dock_hidden) {
 				if (ctx.dock_surface)
 					dock_destroy_wl(&ctx);
 				st->want_dock_redraw = false;
 			} else {
-				if (!ctx.dock_surface)
+				if (!ctx.dock_surface || ctx.dock_surface_mode != st->dock_mode)
 					dock_create_wl(&ctx);
 				if (st->want_dock_redraw && ctx.dock_surface && ctx.dock_configured)
 					dock_render_wl(&ctx);
@@ -1279,10 +1414,13 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 			nfds++;
 		}
 
-		bool track_dot = (opts->daemon_mode || opts->dock_only) &&
-		                 !st->dock_hidden && !st->dock_expanded &&
-		                 ctx.dock_surface && ctx.dock_configured;
-		int poll_ms = track_dot ? 33 : 500;
+		int poll_ms = 500;
+		if ((opts->daemon_mode || opts->dock_only) && ctx.dock_surface && ctx.dock_configured) {
+			if (st->dock_mode == DOCK_MODE_VERTICAL && dock_needs_fast_tick(st))
+				poll_ms = 16;
+			else if (st->dock_mode == DOCK_MODE_CORNER && !st->dock_expanded)
+				poll_ms = 33;
+		}
 		int pr = poll(fds, nfds, poll_ms);
 		if (pr < 0) {
 			wl_display_cancel_read(ctx.display);

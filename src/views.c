@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: 0BSD */
 #include "views.h"
 #include "backend.h"
+#include "dock_icons.h"
 #include "pebble.h"
 
 #include <ctype.h>
@@ -23,24 +24,94 @@
 #define BTN_CODE_MIDDLE 2u
 #define BTN_CODE_RIGHT  3u
 
+static void sync_legacy_ctx_fields(shell_state_t *st)
+{
+	if (!st) return;
+	st->dock_ctx_open = st->dock_ctx.open;
+	st->dock_ctx_item_idx = st->dock_ctx.open ? st->dock_ctx.entry_idx : -1;
+	st->dock_ctx_x = st->dock_ctx.x;
+	st->dock_ctx_y = st->dock_ctx.y;
+	st->dock_ctx_hover = st->dock_ctx.hover_row;
+}
+
+static void dock_close_ctx_menu(shell_state_t *st);
+
 static void dock_normalize_scroll(shell_state_t *st)
 {
 	if (!st) return;
-	if (st->dock_item_count <= DOCK_VISIBLE_SLOTS) {
+	int n = st->dock_entry_count;
+	st->dock_item_count = n;
+	if (n <= DOCK_VISIBLE_SLOTS) {
 		st->dock_scroll = 0;
 		st->dock_orbit = 0.0f;
 	} else {
-		st->dock_scroll %= st->dock_item_count;
+		st->dock_scroll %= n;
 		if (st->dock_scroll < 0)
-			st->dock_scroll += st->dock_item_count;
+			st->dock_scroll += n;
 		st->dock_orbit = (float)st->dock_scroll;
 	}
-	if (st->dock_hover_idx >= st->dock_item_count)
+	if (st->dock_hover_idx >= n)
 		st->dock_hover_idx = -1;
-	if (st->dock_ctx_item_idx >= st->dock_item_count) {
-		st->dock_ctx_open = false;
-		st->dock_ctx_item_idx = -1;
-		st->dock_ctx_hover = -1;
+	if (st->vdock.hover_idx >= n)
+		st->vdock.hover_idx = -1;
+	if (st->dock_ctx.open && st->dock_ctx.entry_idx >= n) {
+		dock_close_ctx_menu(st);
+	}
+}
+
+void dock_rebuild_entries(shell_state_t *st)
+{
+	if (!st) return;
+	/* Also keep legacy dock_items[] populated for any tests reading dock_items[] directly */
+	int resolved_n = dock_resolve_items(&st->dock_cfg, &st->apps,
+	                                    st->dock_items, DOCK_MAX_PINNED);
+	(void)resolved_n;
+	st->dock_entry_count = dock_build_entries(&st->dock_cfg, &st->apps,
+	                                          &st->wm_wins, &st->wm,
+	                                          st->dock_entries, DOCK_MAX_ENTRIES,
+	                                          &st->dock_pinned_count);
+	/* Keep legacy dock_items[] mirrored for first DOCK_MAX_PINNED entries */
+	int mirror = st->dock_entry_count < DOCK_MAX_PINNED ? st->dock_entry_count : DOCK_MAX_PINNED;
+	for (int i = 0; i < mirror; i++) {
+		snprintf(st->dock_items[i].id, sizeof(st->dock_items[i].id), "%s", st->dock_entries[i].id);
+		snprintf(st->dock_items[i].label, sizeof(st->dock_items[i].label), "%s", st->dock_entries[i].label);
+		snprintf(st->dock_items[i].cmd, sizeof(st->dock_items[i].cmd), "%s", st->dock_entries[i].cmd);
+		snprintf(st->dock_items[i].icon_name, sizeof(st->dock_items[i].icon_name), "%s", st->dock_entries[i].icon_name);
+		st->dock_items[i].glyph = st->dock_entries[i].glyph;
+		st->dock_items[i].open_view = st->dock_entries[i].open_view;
+	}
+	dock_normalize_scroll(st);
+
+	/* Update right-edge intellihide overlap state for Vertical mode */
+	int ox = st->wm.has_active_output_geom ? st->wm.active_out_x : 0;
+	int oy = st->wm.has_active_output_geom ? st->wm.active_out_y : 0;
+	int ow = (st->wm.has_active_output_geom && st->wm.active_out_w > 0)
+	             ? st->wm.active_out_w : (st->vdock.out_w > 0 ? st->vdock.out_w : 1280);
+	int oh = (st->wm.has_active_output_geom && st->wm.active_out_h > 0)
+	             ? st->wm.active_out_h : (st->vdock.out_h > 0 ? st->vdock.out_h : 720);
+	int bh = st->wm.bar_height > 0 ? st->wm.bar_height : 38;
+	bool old_hide = st->vdock.wants_hide;
+	st->vdock.wants_hide = dock_check_right_edge_overlap(
+		&st->wm_wins, st->wm.ws, ox, oy, ow, oh, bh, VDOCK_PILL_W + VDOCK_EDGE_MARGIN + 6);
+	if (st->vdock.wants_hide != old_hide && st->dock_mode == DOCK_MODE_VERTICAL)
+		st->want_dock_redraw = true;
+}
+
+void dock_refresh_windows(shell_state_t *st)
+{
+	if (!st) return;
+	wm_window_list_t prev = st->wm_wins;
+	if (!ipc_wm_list_windows(&st->wm_wins)) {
+		/* Keep empty list and rely on wm.apps_running fallback */
+		memset(&st->wm_wins, 0, sizeof(st->wm_wins));
+	}
+	dock_rebuild_entries(st);
+	if (prev.count != st->wm_wins.count ||
+	    memcmp(&prev, &st->wm_wins, sizeof(prev)) != 0) {
+		if (st->dock_mode == DOCK_MODE_VERTICAL ||
+		    (st->dock_mode == DOCK_MODE_CORNER && st->dock_expanded)) {
+			st->want_dock_redraw = true;
+		}
 	}
 }
 
@@ -48,37 +119,90 @@ void dock_reload_config(shell_state_t *st)
 {
 	if (!st) return;
 	dock_config_load(&st->dock_cfg);
-	st->dock_hidden = st->dock_cfg.dock_hidden;
-	st->dock_item_count = dock_resolve_items(&st->dock_cfg, &st->apps,
-	                                         st->dock_items, DOCK_MAX_PINNED);
-	dock_normalize_scroll(st);
-	if (st->dock_hidden) {
+	st->dock_mode = st->dock_cfg.dock_mode;
+	st->dock_hidden = (st->dock_mode == DOCK_MODE_OFF);
+	dock_rebuild_entries(st);
+	if (st->dock_mode != DOCK_MODE_CORNER) {
 		st->dock_expanded = false;
-		st->dock_ctx_open = false;
 		st->dock_hover_idx = -1;
 	}
+	if (st->dock_mode == DOCK_MODE_OFF) {
+		dock_close_ctx_menu(st);
+		st->vdock.hovered = false;
+		st->vdock.hover_idx = -1;
+	}
 	st->want_dock_redraw = true;
+}
+
+void dock_set_mode(shell_state_t *st, dock_mode_t mode)
+{
+	if (!st) return;
+	dock_config_set_mode(&st->dock_cfg, mode);
+	st->dock_mode = st->dock_cfg.dock_mode;
+	st->dock_hidden = st->dock_cfg.dock_hidden;
+
+	dock_close_ctx_menu(st);
+	st->dock_expanded = false;
+	st->dock_hover_idx = -1;
+	st->dock_rearm_leave = false;
+	st->vdock.hovered = false;
+	st->vdock.hover_idx = -1;
+	st->vdock.pressed = false;
+	st->vdock.pressed_idx = -1;
+	st->vdock.mag_strength = 0.0f;
+
+	if (st->dock_mode == DOCK_MODE_CORNER) {
+		st->dock_dot_has_drawn = false;
+	} else if (st->dock_mode == DOCK_MODE_VERTICAL) {
+		st->vdock.slide = 0.0f;
+		st->vdock.revealed = true;
+		st->vdock.leave_ms = 0;
+		dock_refresh_windows(st);
+	}
+
+	dock_config_save(&st->dock_cfg);
+	st->want_dock_redraw = true;
+	if (st->active_view == VIEW_QUICK_SETTINGS)
+		st->want_redraw = true;
+}
+
+void dock_cycle_mode(shell_state_t *st)
+{
+	if (!st) return;
+	dock_set_mode(st, dock_mode_next(st->dock_mode));
 }
 
 void dock_set_hidden(shell_state_t *st, bool hidden)
 {
 	if (!st) return;
-	st->dock_hidden = hidden;
-	st->dock_cfg.dock_hidden = hidden;
 	if (hidden) {
-		st->dock_expanded = false;
-		st->dock_ctx_open = false;
-		st->dock_ctx_item_idx = -1;
-		st->dock_ctx_hover = -1;
-		st->dock_hover_idx = -1;
-		st->dock_rearm_leave = false;
+		dock_set_mode(st, DOCK_MODE_OFF);
 	} else {
-		st->dock_dot_has_drawn = false;
+		dock_mode_t restore = (st->dock_cfg.last_active_mode == DOCK_MODE_VERTICAL)
+		                          ? DOCK_MODE_VERTICAL : DOCK_MODE_CORNER;
+		dock_set_mode(st, restore);
 	}
-	dock_config_save(&st->dock_cfg);
-	st->want_dock_redraw = true;
-	if (st->active_view == VIEW_QUICK_SETTINGS)
-		st->want_redraw = true;
+}
+
+bool dock_needs_fast_tick(const shell_state_t *st)
+{
+	if (!st || st->dock_mode == DOCK_MODE_OFF) return false;
+	if (st->dock_mode == DOCK_MODE_CORNER)
+		return !st->dock_expanded;
+	/* Vertical mode: fast 60fps tick only during active transitions, bounce, or hide delay */
+	const vdock_state_t *vd = &st->vdock;
+	float target_slide = vdock_is_tucked(vd, st->dock_ctx.open) ? 1.0f : 0.0f;
+	float target_mag = (vd->hovered && !st->dock_ctx.open && vd->slide < 0.2f) ? 1.0f : 0.0f;
+	if (fabsf(vd->slide - target_slide) > 0.005f) return true;
+	if (fabsf(vd->mag_strength - target_mag) > 0.005f) return true;
+	if (vd->bounce_app[0] != '\0') return true;
+	if (vd->wants_hide && !vd->hovered && !st->dock_ctx.open && vd->revealed) return true;
+	if (vd->hover_idx >= 0 && vd->hover_since_ms > 0 && !st->dock_ctx.open) {
+		uint64_t now = shell_now_ms();
+		if (now >= vd->hover_since_ms && (now - vd->hover_since_ms) < VDOCK_TOOLTIP_DWELL_MS + 80ULL)
+			return true;
+	}
+	return false;
 }
 
 uint64_t shell_now_ms(void)
@@ -451,11 +575,17 @@ void shell_handle_ipc_command(shell_state_t *st, const char *raw_cmd,
 		return;
 	}
 	if (strcmp(cmd, "status") == 0) {
-		snprintf(reply, cap, "OK view=%s dock=%s hidden=%d pinned=%d\n",
+		const char *dstate = "collapsed";
+		if (st->dock_mode == DOCK_MODE_OFF) dstate = "hidden";
+		else if (st->dock_mode == DOCK_MODE_VERTICAL) dstate = "vertical";
+		else if (st->dock_expanded) dstate = "expanded";
+		snprintf(reply, cap, "OK view=%s dock=%s mode=%s hidden=%d pinned=%d entries=%d\n",
 		         shell_view_to_name(st->active_view),
-		         st->dock_hidden ? "hidden" : (st->dock_expanded ? "expanded" : "collapsed"),
+		         dstate,
+		         dock_mode_name(st->dock_mode),
 		         st->dock_hidden ? 1 : 0,
-		         st->dock_item_count);
+		         st->dock_pinned_count,
+		         st->dock_entry_count);
 		return;
 	}
 	if (strcmp(cmd, "search-status") == 0) {
@@ -486,14 +616,24 @@ void shell_handle_ipc_command(shell_state_t *st, const char *raw_cmd,
 		return;
 	}
 	if (strcmp(cmd, "expand-dock") == 0) {
-		if (st->dock_hidden) {
+		if (st->dock_mode == DOCK_MODE_OFF) {
 			snprintf(reply, cap, "OK hidden\n");
+			return;
+		}
+		if (st->dock_mode == DOCK_MODE_VERTICAL) {
+			st->vdock.revealed = true;
+			st->vdock.slide = 0.0f;
+			ipc_wm_get_status(&st->wm);
+			dock_refresh_windows(st);
+			st->want_dock_redraw = true;
+			snprintf(reply, cap, "OK vertical\n");
 			return;
 		}
 		st->dock_expanded = true;
 		st->dock_rearm_leave = false;
-		st->dock_ctx_open = false;
+		dock_close_ctx_menu(st);
 		ipc_wm_get_status(&st->wm);
+		dock_refresh_windows(st);
 		st->want_dock_redraw = true;
 		snprintf(reply, cap, "OK expanded\n");
 		return;
@@ -503,23 +643,41 @@ void shell_handle_ipc_command(shell_state_t *st, const char *raw_cmd,
 		dock_reload_config(st);
 		if (st->active_view == VIEW_APP_MENU || st->active_view == VIEW_QUICK_SETTINGS)
 			st->want_redraw = true;
-		snprintf(reply, cap, "OK hidden=%d pinned=%d\n",
-		         st->dock_hidden ? 1 : 0, st->dock_item_count);
+		snprintf(reply, cap, "OK mode=%s hidden=%d pinned=%d\n",
+		         dock_mode_name(st->dock_mode),
+		         st->dock_hidden ? 1 : 0, st->dock_pinned_count);
+		return;
+	}
+	if (strncmp(cmd, "dock-mode ", 10) == 0) {
+		const char *arg = cmd + 10;
+		if (strcmp(arg, "cycle") == 0) {
+			dock_cycle_mode(st);
+		} else {
+			dock_mode_t m = DOCK_MODE_CORNER;
+			if (!dock_mode_parse(arg, &m)) {
+				snprintf(reply, cap, "ERR invalid_mode\n");
+				return;
+			}
+			dock_set_mode(st, m);
+		}
+		snprintf(reply, cap, "OK mode=%s hidden=%d\n",
+		         dock_mode_name(st->dock_mode), st->dock_hidden ? 1 : 0);
 		return;
 	}
 	if (strcmp(cmd, "dock-hide") == 0) {
 		dock_set_hidden(st, true);
-		snprintf(reply, cap, "OK hidden=1\n");
+		snprintf(reply, cap, "OK mode=off hidden=1\n");
 		return;
 	}
 	if (strcmp(cmd, "dock-show") == 0) {
 		dock_set_hidden(st, false);
-		snprintf(reply, cap, "OK hidden=0\n");
+		snprintf(reply, cap, "OK mode=%s hidden=0\n", dock_mode_name(st->dock_mode));
 		return;
 	}
 	if (strcmp(cmd, "dock-toggle") == 0) {
 		dock_set_hidden(st, !st->dock_hidden);
-		snprintf(reply, cap, "OK hidden=%d\n", st->dock_hidden ? 1 : 0);
+		snprintf(reply, cap, "OK mode=%s hidden=%d\n",
+		         dock_mode_name(st->dock_mode), st->dock_hidden ? 1 : 0);
 		return;
 	}
 	if (strncmp(cmd, "dock-pin ", 9) == 0) {
@@ -530,14 +688,12 @@ void shell_handle_ipc_command(shell_state_t *st, const char *raw_cmd,
 		}
 		if (dock_config_pin(&st->dock_cfg, norm)) {
 			dock_config_save(&st->dock_cfg);
-			st->dock_item_count = dock_resolve_items(&st->dock_cfg, &st->apps,
-			                                         st->dock_items, DOCK_MAX_PINNED);
-			dock_normalize_scroll(st);
+			dock_rebuild_entries(st);
 			st->want_dock_redraw = true;
 			if (st->active_view == VIEW_APP_MENU) st->want_redraw = true;
-			snprintf(reply, cap, "OK pinned=%s count=%d\n", norm, st->dock_item_count);
+			snprintf(reply, cap, "OK pinned=%s count=%d\n", norm, st->dock_pinned_count);
 		} else {
-			snprintf(reply, cap, "OK unchanged count=%d\n", st->dock_item_count);
+			snprintf(reply, cap, "OK unchanged count=%d\n", st->dock_pinned_count);
 		}
 		return;
 	}
@@ -549,25 +705,26 @@ void shell_handle_ipc_command(shell_state_t *st, const char *raw_cmd,
 		}
 		if (dock_config_unpin(&st->dock_cfg, norm)) {
 			dock_config_save(&st->dock_cfg);
-			st->dock_item_count = dock_resolve_items(&st->dock_cfg, &st->apps,
-			                                         st->dock_items, DOCK_MAX_PINNED);
-			dock_normalize_scroll(st);
+			dock_rebuild_entries(st);
 			st->want_dock_redraw = true;
 			if (st->active_view == VIEW_APP_MENU) st->want_redraw = true;
-			snprintf(reply, cap, "OK unpinned=%s count=%d\n", norm, st->dock_item_count);
+			snprintf(reply, cap, "OK unpinned=%s count=%d\n", norm, st->dock_pinned_count);
 		} else {
-			snprintf(reply, cap, "OK not_pinned count=%d\n", st->dock_item_count);
+			snprintf(reply, cap, "OK not_pinned count=%d\n", st->dock_pinned_count);
 		}
 		return;
 	}
 	if (strncmp(cmd, "dock-scroll ", 12) == 0) {
 		int delta = atoi(cmd + 12);
 		dock_pointer_scroll(st, delta);
-		snprintf(reply, cap, "OK scroll=%d count=%d\n", st->dock_scroll, st->dock_item_count);
+		snprintf(reply, cap, "OK scroll=%d count=%d\n",
+		         st->dock_mode == DOCK_MODE_VERTICAL ? st->vdock.scroll_px : st->dock_scroll,
+		         st->dock_entry_count);
 		return;
 	}
 	if (strcmp(cmd, "dock-list") == 0) {
-		int off = snprintf(reply, cap, "OK hidden=%d pinned=", st->dock_hidden ? 1 : 0);
+		int off = snprintf(reply, cap, "OK mode=%s hidden=%d pinned=",
+		                   dock_mode_name(st->dock_mode), st->dock_hidden ? 1 : 0);
 		for (int i = 0; i < st->dock_cfg.pinned_count && off > 0 && (size_t)off + 4 < cap; i++) {
 			off += snprintf(reply + off, cap - (size_t)off, "%s%s",
 			                i > 0 ? "," : "", st->dock_cfg.pinned[i]);
@@ -684,6 +841,9 @@ void shell_state_init(shell_state_t *st)
 	st->dock_hover_idx = -1;
 	st->dock_ctx_item_idx = -1;
 	st->dock_ctx_hover = -1;
+	st->vdock.hover_idx = -1;
+	st->vdock.pressed_idx = -1;
+	st->vdock.revealed = true;
 	st->hover_x = -1;
 	st->hover_y = -1;
 	st->hover_id = -1;
@@ -693,9 +853,10 @@ void shell_state_init(shell_state_t *st)
 	cal_set_today(st);
 	desktop_apps_load(&st->apps);
 	refilter_apps(st);
+	ipc_wm_get_status(&st->wm);
+	ipc_wm_list_windows(&st->wm_wins);
 	dock_reload_config(st);
 	st->want_dock_redraw = false;
-	ipc_wm_get_status(&st->wm);
 	ipc_quick_state_refresh(&st->qs, &st->wm);
 	shell_notif_reload(st);
 	snprintf(st->qs.dnd_sub, sizeof(st->qs.dnd_sub), "%s",
@@ -708,6 +869,7 @@ void shell_state_fini(shell_state_t *st)
 	if (!st) return;
 	shell_notif_stop(st);
 	wallpaper_list_free(&st->wallpapers);
+	dock_icon_cache_clear();
 }
 
 static void sync_qs_audio_and_dnd(shell_state_t *st)
@@ -828,20 +990,20 @@ const curve_theme_t *shell_state_theme(const shell_state_t *st)
 #define WALL_MENU_W    356
 #define WALL_MENU_H    404
 
-/* Quick Settings slider, wallpaper & dock card constants relative to content origin */
+/* Quick Settings slider, wallpaper & 3-mode dock cycle tile constants */
 #define SLIDER_X       42
 #define SLIDER_W      208
 #define QS_WALL_Y     248
 #define QS_WALL_H      36
-#define QS_DOCK_Y     290
-#define QS_DOCK_H      36
-#define QS_DIV_Y      334
-#define VOL_ROW_Y     342
-#define MIC_ROW_Y     392
+#define QS_DOCK_Y     292
+#define QS_DOCK_H      52
+#define QS_DIV_Y      352
+#define VOL_ROW_Y     360
+#define MIC_ROW_Y     410
 
 static int qs_bright_row_y(const shell_state_t *st)
 {
-	return audio_has_mic(&st->audio) ? 442 : 392;
+	return audio_has_mic(&st->audio) ? 460 : 410;
 }
 
 static int qs_audio_y(const shell_state_t *st)
@@ -1172,9 +1334,7 @@ static void app_menu_toggle_pin(shell_state_t *st, const desktop_app_t *app)
 	bool now_pinned = false;
 	if (dock_config_toggle_pin(&st->dock_cfg, app->id, &now_pinned)) {
 		dock_config_save(&st->dock_cfg);
-		st->dock_item_count = dock_resolve_items(&st->dock_cfg, &st->apps,
-		                                         st->dock_items, DOCK_MAX_PINNED);
-		dock_normalize_scroll(st);
+		dock_rebuild_entries(st);
 		st->want_redraw = true;
 		st->want_dock_redraw = true;
 	}
@@ -1704,38 +1864,54 @@ static void render_quick_settings_body(const shell_state_t *st, ui_surface_t *s,
 		                       t->text_muted, PB_CHEVRON_RIGHT);
 	}
 
-	/* Corner Dock Show / Hide toggle switch card */
+	/* 3-Mode Dock Cycle Tile (styled like Auto-Tile: Corner -> Vertical -> Off -> Corner) */
 	{
 		int dx = ox + 12, dy = oy + QS_DOCK_Y, dw = QS_MENU_W - 24, dh = QS_DOCK_H;
 		bool dhov = (st->hover_id == 251);
 		bool dfoc = (st->qs_focus == 251);
-		bool dock_on = !st->dock_hidden;
-		ui_fill_round_rect(s, (float)dx, (float)dy, (float)dw, (float)dh, 9.0f,
-		                   dhov ? t->bg_surface_hover : t->bg_surface);
-		ui_stroke_round_rect(s, (float)dx, (float)dy, (float)dw, (float)dh, 9.0f,
-		                     dfoc ? 1.5f : 1.0f, (dhov || dfoc) ? t->accent_border : t->border);
-		ui_draw_glyph_centered(s, f->icon, (float)(dx + 18), (float)(dy + dh / 2),
-		                       dock_on ? t->text_primary : t->text_muted,
-		                       dock_on ? PB_EYE : PB_EYE_OFF);
-		int dty = dy + dh / 2 + (f->sans_bold->ascent - f->sans_bold->descent) / 2;
-		ui_draw_text(s, f->sans_bold, dx + 34, dty, t->text_primary, "Corner Dock");
+		bool active = (st->dock_mode != DOCK_MODE_OFF);
 
-		const char *dstate = dock_on ? "On" : "Off";
-		int sw_w = 34, sw_h = 18;
-		int sw_x = dx + dw - 10 - sw_w;
-		int sw_y = dy + (dh - sw_h) / 2;
-		int stw = ui_measure_text(f->sans_sm, dstate);
-		ui_draw_text(s, f->sans_sm, sw_x - 8 - stw, dty,
-		             dock_on ? t->text_secondary : t->text_muted, dstate);
+		uint32_t dglyph = PB_APP_GRID;
+		const char *dsub = "Corner";
+		if (st->dock_mode == DOCK_MODE_VERTICAL) {
+			dglyph = PB_LAYOUT_MASTER;
+			dsub = "Vertical";
+		} else if (st->dock_mode == DOCK_MODE_OFF) {
+			dglyph = PB_EYE_OFF;
+			dsub = "Off";
+		}
 
-		/* Crisp pill switch track + knob */
-		ui_fill_round_rect(s, (float)sw_x, (float)sw_y, (float)sw_w, (float)sw_h, 9.0f,
-		                   dock_on ? t->accent : t->bg_input);
-		ui_stroke_round_rect(s, (float)sw_x, (float)sw_y, (float)sw_w, (float)sw_h, 9.0f, 1.0f,
-		                     dock_on ? t->accent : t->border);
-		float knob_x = dock_on ? (float)(sw_x + sw_w - 9) : (float)(sw_x + 9);
-		float knob_y = (float)(sw_y + sw_h / 2);
-		ui_fill_circle(s, knob_x, knob_y, 6.0f, dock_on ? t->on_accent : t->text_muted);
+		/* Exact 4-Color Semantic Rule matching Auto-Tile */
+		uint32_t bg = active ? (dhov ? t->accent_hover : t->accent) :
+		              (dhov ? t->bg_surface_hover : t->bg_surface);
+		uint32_t bd = active ? t->accent : (dfoc ? t->accent_border : t->border);
+		uint32_t ic_fg = active ? t->on_accent : t->text_secondary;
+		uint32_t fg1 = active ? t->on_accent : t->text_primary;
+		uint32_t fg2 = active ? t->on_accent : t->text_muted;
+
+		ui_fill_round_rect(s, (float)dx, (float)dy, (float)dw, (float)dh, 10.0f, bg);
+		ui_stroke_round_rect(s, (float)dx, (float)dy, (float)dw, (float)dh, 10.0f,
+		                     dfoc ? 1.5f : 1.0f, bd);
+
+		ui_draw_glyph_centered(s, f->icon_lg, (float)(dx + 22), (float)(dy + dh / 2),
+		                       ic_fg, dglyph);
+		ui_draw_text_ellipsize(s, f->sans_bold, dx + 42, dy + 23, dw - 108, fg1, "Dock");
+		ui_draw_text_ellipsize(s, f->sans_sm,   dx + 42, dy + 39, dw - 108, fg2, dsub);
+
+		/* Crisp 3-mode cycle progress pills on the right (Corner / Vertical / Off) */
+		int cur_idx = (st->dock_mode == DOCK_MODE_CORNER) ? 0 :
+		              (st->dock_mode == DOCK_MODE_VERTICAL ? 1 : 2);
+		int px = dx + dw - 44;
+		int py = dy + dh / 2 - 2;
+		uint32_t pip_on = active ? t->on_accent : t->text_secondary;
+		uint32_t pip_dim = active ? ((t->on_accent & 0x00FFFFFFu) | 0x55000000u)
+		                          : ((t->text_muted & 0x00FFFFFFu) | 0x66000000u);
+		for (int m = 0; m < 3; m++) {
+			int pw = (m == cur_idx) ? 14 : 5;
+			ui_fill_round_rect(s, (float)px, (float)py, (float)pw, 5.0f, 2.5f,
+			                   (m == cur_idx) ? pip_on : pip_dim);
+			px += pw + 4;
+		}
 	}
 
 	/* Divider above sliders */
@@ -1937,9 +2113,9 @@ static void click_quick_settings(shell_state_t *st, int rx, int ry, uint32_t but
 		return;
 	}
 
-	/* Corner Dock Show / Hide toggle switch card */
+	/* 3-Mode Dock Cycle Tile (Corner -> Vertical -> Off -> Corner) */
 	if (pt_in(rx, cy, 12, QS_DOCK_Y, QS_MENU_W - 24, QS_DOCK_H)) {
-		dock_set_hidden(st, !st->dock_hidden);
+		dock_cycle_mode(st);
 		return;
 	}
 
@@ -2517,7 +2693,7 @@ void view_key_event(shell_state_t *st, uint32_t keysym, const char *utf8)
 		}
 		if (keysym == XKB_KEY_Return || keysym == XKB_KEY_KP_Enter || keysym == XKB_KEY_space) {
 			if (st->qs_focus == 251) {
-				dock_set_hidden(st, !st->dock_hidden);
+				dock_cycle_mode(st);
 			} else if (st->qs_focus == 401) {
 				ipc_toggle_mute(&st->qs);
 				st->want_redraw = true;
@@ -2633,23 +2809,25 @@ void dock_mark_dot_drawn(shell_state_t *st)
 
 int dock_visible_count(const shell_state_t *st)
 {
-	if (!st || st->dock_item_count <= 0)
-		return 0;
-	return st->dock_item_count < DOCK_VISIBLE_SLOTS ? st->dock_item_count : DOCK_VISIBLE_SLOTS;
+	if (!st) return 0;
+	int n = st->dock_entry_count > 0 ? st->dock_entry_count : st->dock_item_count;
+	if (n <= 0) return 0;
+	return n < DOCK_VISIBLE_SLOTS ? n : DOCK_VISIBLE_SLOTS;
 }
 
 int dock_item_for_slot(const shell_state_t *st, int slot)
 {
-	if (!st || st->dock_item_count <= 0)
-		return -1;
+	if (!st) return -1;
+	int n = st->dock_entry_count > 0 ? st->dock_entry_count : st->dock_item_count;
+	if (n <= 0) return -1;
 	int vis = dock_visible_count(st);
 	if (slot < 0 || slot >= vis)
 		return -1;
-	if (st->dock_item_count <= DOCK_VISIBLE_SLOTS)
+	if (n <= DOCK_VISIBLE_SLOTS)
 		return slot;
-	int idx = (st->dock_scroll + slot) % st->dock_item_count;
+	int idx = (st->dock_scroll + slot) % n;
 	if (idx < 0)
-		idx += st->dock_item_count;
+		idx += n;
 	return idx;
 }
 
@@ -2708,65 +2886,186 @@ void dock_orb_position(const shell_state_t *st, int slot, int buf_w, int buf_h,
 
 bool dock_point_in_ctx_menu(const shell_state_t *st, int x, int y)
 {
-	if (!st || !st->dock_ctx_open) return false;
-	return pt_in(x, y, st->dock_ctx_x, st->dock_ctx_y, DOCK_CTX_W, DOCK_CTX_H);
-}
-
-static int dock_ctx_row_y(int row)
-{
-	if (row < 3) return 5 + row * 26;
-	return 88; /* below divider */
+	if (!st || !st->dock_ctx.open) return false;
+	return dock_ctx_point_in(&st->dock_ctx, x, y);
 }
 
 int dock_ctx_hit_row(const shell_state_t *st, int x, int y)
 {
-	if (!dock_point_in_ctx_menu(st, x, y)) return -1;
-	int rx = x - st->dock_ctx_x;
-	int ry = y - st->dock_ctx_y;
-	for (int i = 0; i < 4; i++) {
-		if (pt_in(rx, ry, 4, dock_ctx_row_y(i), DOCK_CTX_W - 8, 25))
-			return i;
-	}
-	return -1;
+	if (!st || !st->dock_ctx.open) return -1;
+	return dock_ctx_hit_test(&st->dock_ctx, x, y);
 }
 
 static void dock_open_ctx_menu(shell_state_t *st, int item_idx, int click_x, int click_y,
                                int buf_w, int buf_h)
 {
-	if (!st || item_idx < 0 || item_idx >= st->dock_item_count) return;
-	st->dock_ctx_open = true;
-	st->dock_ctx_item_idx = item_idx;
-	st->dock_ctx_hover = -1;
-
-	/* Position compact menu cleanly inside the dock buffer near the clicked orb */
-	int mx = click_x - DOCK_CTX_W / 2;
-	int my = click_y - DOCK_CTX_H / 2;
-	if (mx < 4) mx = 4;
-	if (my < 4) my = 4;
-	if (mx + DOCK_CTX_W > buf_w - 4) mx = buf_w - DOCK_CTX_W - 4;
-	if (my + DOCK_CTX_H > buf_h - 4) my = buf_h - DOCK_CTX_H - 4;
-	st->dock_ctx_x = mx;
-	st->dock_ctx_y = my;
+	if (!st || item_idx < 0 || item_idx >= st->dock_entry_count) return;
+	dock_build_ctx_menu(&st->dock_ctx, &st->dock_entries[item_idx], item_idx,
+	                    st->dock_pinned_count, st->dock_mode,
+	                    click_x, click_y, buf_w, buf_h);
+	sync_legacy_ctx_fields(st);
 	st->want_dock_redraw = true;
 }
 
 static void dock_close_ctx_menu(shell_state_t *st)
 {
 	if (!st) return;
-	if (st->dock_ctx_open) {
-		st->dock_ctx_open = false;
-		st->dock_ctx_item_idx = -1;
-		st->dock_ctx_hover = -1;
+	if (st->dock_ctx.open || st->dock_ctx_open) {
+		st->dock_ctx.open = false;
+		st->dock_ctx.entry_idx = -1;
+		st->dock_ctx.hover_row = -1;
+		sync_legacy_ctx_fields(st);
 		st->want_dock_redraw = true;
 	}
 }
 
-/* Draw subtle inner-arc revolver chamber pips at r=64px when more apps are pinned
+void dock_execute_entry_click(shell_state_t *st, int entry_idx, uint32_t button)
+{
+	if (!st || entry_idx < 0 || entry_idx >= st->dock_entry_count) return;
+	const dock_entry_t *e = &st->dock_entries[entry_idx];
+	dock_click_plan_t plan;
+	dock_decide_click_action(e, st->wm.ws, button, &plan);
+
+	switch (plan.action) {
+	case DOCK_ACT_OPEN_VIEW:
+		st->want_open_view = (shell_view_t)plan.open_view;
+		break;
+	case DOCK_ACT_LAUNCH:
+		if (plan.cmd[0]) {
+			ipc_spawn_cmd(plan.cmd);
+			if (plan.start_bounce && plan.app_id[0]) {
+				snprintf(st->vdock.bounce_app, sizeof(st->vdock.bounce_app), "%s", plan.app_id);
+				st->vdock.bounce_start_ms = shell_now_ms();
+				st->want_dock_redraw = true;
+			}
+		}
+		break;
+	case DOCK_ACT_FOCUS_WIN:
+		if (!ipc_wm_focus_window(plan.target_win_id) && e->cmd[0]) {
+			ipc_spawn_cmd(e->cmd);
+		}
+		break;
+	case DOCK_ACT_FOCUS_APP: {
+		char cmd[96];
+		snprintf(cmd, sizeof(cmd), "focus app %s", plan.app_id);
+		if (!ipc_wm_send_cmd(cmd, NULL, 0) && plan.cmd[0])
+			ipc_spawn_cmd(plan.cmd);
+		break;
+	}
+	case DOCK_ACT_MINIMIZE_WIN:
+		(void)ipc_wm_minimize_window(plan.target_win_id, "toggle");
+		break;
+	default:
+		break;
+	}
+}
+
+void dock_execute_ctx_row(shell_state_t *st, int row_idx)
+{
+	if (!st || !st->dock_ctx.open) return;
+	if (row_idx < 0 || row_idx >= st->dock_ctx.row_count) return;
+	const dock_ctx_row_t *r = &st->dock_ctx.rows[row_idx];
+	if (!r->enabled) return;
+
+	int idx = st->dock_ctx.entry_idx;
+	dock_ctx_action_t act = r->action;
+	const dock_entry_t *e = (idx >= 0 && idx < st->dock_entry_count) ? &st->dock_entries[idx] : NULL;
+
+	switch (act) {
+	case DOCK_CTX_LAUNCH:
+		if (e) {
+			if (e->open_view != VIEW_NONE) {
+				st->want_open_view = (shell_view_t)e->open_view;
+			} else if (e->cmd[0]) {
+				ipc_spawn_cmd(e->cmd);
+				snprintf(st->vdock.bounce_app, sizeof(st->vdock.bounce_app), "%s", e->id);
+				st->vdock.bounce_start_ms = shell_now_ms();
+			}
+		}
+		dock_close_ctx_menu(st);
+		if (st->dock_mode == DOCK_MODE_CORNER) dock_collapse(st, false);
+		break;
+	case DOCK_CTX_FOCUS:
+		if (e) {
+			if (e->focused && e->win_count > 1) {
+				dock_execute_entry_click(st, idx, BTN_CODE_LEFT);
+			} else if (e->win_count > 0 && e->win_ids[0] != 0) {
+				ipc_wm_focus_window(e->win_ids[0]);
+			} else {
+				char cmd[96];
+				snprintf(cmd, sizeof(cmd), "focus app %s", e->id);
+				ipc_wm_send_cmd(cmd, NULL, 0);
+			}
+		}
+		dock_close_ctx_menu(st);
+		if (st->dock_mode == DOCK_MODE_CORNER) dock_collapse(st, false);
+		break;
+	case DOCK_CTX_CLOSE:
+		if (e && e->win_count > 0) {
+			uint64_t wid = e->focused_win_id ? e->focused_win_id : e->win_ids[0];
+			if (wid != 0) ipc_wm_close_window(wid);
+		}
+		dock_close_ctx_menu(st);
+		break;
+	case DOCK_CTX_MOVE_PREV:
+		if (e && e->pinned && e->pin_index > 0) {
+			if (dock_config_move(&st->dock_cfg, e->pin_index, -1)) {
+				dock_config_save(&st->dock_cfg);
+				dock_rebuild_entries(st);
+			}
+		}
+		dock_close_ctx_menu(st);
+		break;
+	case DOCK_CTX_MOVE_NEXT:
+		if (e && e->pinned && e->pin_index >= 0 && e->pin_index + 1 < st->dock_pinned_count) {
+			if (dock_config_move(&st->dock_cfg, e->pin_index, +1)) {
+				dock_config_save(&st->dock_cfg);
+				dock_rebuild_entries(st);
+			}
+		}
+		dock_close_ctx_menu(st);
+		break;
+	case DOCK_CTX_PIN:
+		if (e && !e->pinned) {
+			if (dock_config_pin(&st->dock_cfg, e->id)) {
+				dock_config_save(&st->dock_cfg);
+				dock_rebuild_entries(st);
+				if (st->active_view == VIEW_APP_MENU) st->want_redraw = true;
+			}
+		}
+		dock_close_ctx_menu(st);
+		break;
+	case DOCK_CTX_UNPIN:
+		if (e && e->pinned) {
+			if (dock_config_unpin(&st->dock_cfg, e->id)) {
+				dock_config_save(&st->dock_cfg);
+				dock_rebuild_entries(st);
+				if (st->active_view == VIEW_APP_MENU) st->want_redraw = true;
+			}
+		}
+		dock_close_ctx_menu(st);
+		break;
+	case DOCK_CTX_MODE_CORNER:
+		dock_set_mode(st, DOCK_MODE_CORNER);
+		break;
+	case DOCK_CTX_MODE_VERTICAL:
+		dock_set_mode(st, DOCK_MODE_VERTICAL);
+		break;
+	case DOCK_CTX_MODE_OFF:
+		dock_set_mode(st, DOCK_MODE_OFF);
+		break;
+	default:
+		dock_close_ctx_menu(st);
+		break;
+	}
+}
+
+/* Draw subtle inner-arc revolver chamber pips at r=64px when more apps exist
  * than fit in the fixed DOCK_VISIBLE_SLOTS (4) chamber window. */
 static void dock_render_revolver_pips(const shell_state_t *st, ui_surface_t *s,
                                       const curve_theme_t *t)
 {
-	int count = st->dock_item_count;
+	int count = st->dock_entry_count;
 	if (count <= DOCK_VISIBLE_SLOTS)
 		return;
 
@@ -2793,7 +3092,6 @@ static void dock_render_revolver_pips(const shell_state_t *st, ui_surface_t *s,
 			is_lead = (dist == 0);
 			in_win = (dist < DOCK_VISIBLE_SLOTS);
 		} else {
-			/* Map 16-pip revolver index ring proportionally to active visible chambers */
 			int lead_pip = (scroll * pip_count) / count;
 			is_lead = (p == lead_pip);
 			for (int k = 0; k < DOCK_VISIBLE_SLOTS; k++) {
@@ -2814,13 +3112,19 @@ static void dock_render_revolver_pips(const shell_state_t *st, ui_surface_t *s,
 
 void dock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f)
 {
+	if (!st || !s) return;
+	if (st->dock_mode == DOCK_MODE_VERTICAL) {
+		vdock_render(st, s, f);
+		return;
+	}
+
 	const curve_theme_t *t = shell_state_theme(st);
 	float cx = (float)s->width;
 	float cy = (float)s->height;
 
 	ui_clear(s, 0x00000000u);
 
-	if (st->dock_hidden)
+	if (st->dock_mode == DOCK_MODE_OFF || st->dock_hidden)
 		return;
 
 	if (!st->dock_expanded) {
@@ -2846,10 +3150,10 @@ void dock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f)
 	ui_fill_circle(s, cx - DOCK_DOT_REST_OFFSET, cy - DOCK_DOT_REST_OFFSET,
 	               DOCK_DOT_RADIUS, t->accent);
 
-	/* Subtle inner-arc revolver chamber indicator when pinned_count > DOCK_VISIBLE_SLOTS */
+	/* Subtle inner-arc revolver chamber indicator when entry_count > DOCK_VISIBLE_SLOTS */
 	dock_render_revolver_pips(st, s, t);
 
-	int count = st->dock_item_count;
+	int count = st->dock_entry_count;
 	int vis = dock_visible_count(st);
 
 	if (count == 0 && f && f->sans_sm) {
@@ -2863,45 +3167,80 @@ void dock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f)
 		             t->text_muted, l2);
 	}
 
-	/* Fixed-size chamber orbs (at most DOCK_VISIBLE_SLOTS = 4) rotating via dock_scroll */
-	for (int slot = 0; slot < vis; slot++) {
-		int idx = dock_item_for_slot(st, slot);
-		if (idx < 0 || idx >= count)
-			continue;
-		const dock_resolved_item_t *it = &st->dock_items[idx];
-		float ox = 0.0f, oy = 0.0f, orb_r = DOCK_ORB_RADIUS;
-		dock_orb_pos(slot, vis, s->width, s->height, &ox, &oy, &orb_r);
+	/* Fixed-size chamber orbs (at most DOCK_VISIBLE_SLOTS = 4) rotating via dock_scroll.
+	 * Draw hovered orb second so smooth hover pop renders crisply above neighbors! */
+	for (int pass = 0; pass < 2; pass++) {
+		for (int slot = 0; slot < vis; slot++) {
+			int idx = dock_item_for_slot(st, slot);
+			if (idx < 0 || idx >= count)
+				continue;
+			const dock_entry_t *e = &st->dock_entries[idx];
+			bool hovered = (!st->dock_ctx.open && st->dock_hover_idx == idx) ||
+			               (st->dock_ctx.open && st->dock_ctx.entry_idx == idx);
+			if ((pass == 0 && hovered) || (pass == 1 && !hovered))
+				continue;
 
-		bool hovered = (!st->dock_ctx_open && st->dock_hover_idx == idx) ||
-		               (st->dock_ctx_open && st->dock_ctx_item_idx == idx);
-		bool focused = (st->wm.focused_app[0] && strcasecmp(st->wm.focused_app, it->id) == 0);
-		bool running = focused || ipc_wm_app_is_running(&st->wm, it->id);
+			float ox = 0.0f, oy = 0.0f, orb_r = DOCK_ORB_RADIUS;
+			dock_orb_pos(slot, vis, s->width, s->height, &ox, &oy, &orb_r);
 
-		uint32_t bg = hovered ? t->accent : t->bg_surface;
-		uint32_t fg = hovered ? t->on_accent : t->text_primary;
-		uint32_t ring = focused ? t->accent : (hovered ? t->accent : t->border);
+			/* Smooth hover pop magnification inside the fixed 164x164 revolver fan */
+			float draw_r = hovered ? (orb_r + 2.2f) : orb_r;
+			bool focused = e->focused ||
+			               (e->open_view == VIEW_NONE && st->wm.focused_app[0] &&
+			                dock_app_id_matches(st->wm.focused_app, e->id));
+			bool running = e->running || focused ||
+			               (e->open_view == VIEW_NONE && ipc_wm_app_is_running(&st->wm, e->id));
 
-		ui_fill_circle(s, ox, oy, orb_r, bg);
-		ui_stroke_circle(s, ox, oy, orb_r, focused ? 2.0f : 1.0f, ring);
-		if (f && f->icon)
-			ui_draw_glyph_centered(s, f->icon, ox, oy, fg, it->glyph);
+			const dock_icon_bitmap_t *bmp = dock_icon_get(e->icon_name, e->id);
 
-		/* Running/focused dot indicator slightly inward toward hub */
-		if (running) {
-			float dx = cx - ox, dy = cy - oy;
-			float len = sqrtf(dx * dx + dy * dy);
-			if (len > 1.0f) {
-				float dot_x = ox + (dx / len) * (orb_r + 6.0f);
-				float dot_y = oy + (dy / len) * (orb_r + 6.0f);
-				ui_fill_circle(s, dot_x, dot_y, 2.8f, focused ? t->accent : t->text_secondary);
+			uint32_t bg = (bmp && bmp->pixels)
+			                  ? (hovered ? t->bg_surface_hover : t->bg_surface)
+			                  : (hovered ? t->accent : t->bg_surface);
+			uint32_t fg = hovered ? t->on_accent : t->text_primary;
+			uint32_t ring = (focused || hovered) ? t->accent : t->border;
+
+			ui_fill_circle(s, ox, oy, draw_r, bg);
+			ui_stroke_circle(s, ox, oy, draw_r, (focused || hovered) ? 2.0f : 1.0f, ring);
+
+			if (bmp && bmp->pixels) {
+				int isz = hovered ? 24 : 20;
+				int ix = (int)roundf(ox - (float)isz * 0.5f);
+				int iy = (int)roundf(oy - (float)isz * 0.5f);
+				ui_blit_rgba_scaled(s, ix, iy, isz, isz, bmp->pixels, bmp->width, bmp->height,
+				                    1.0f, 0, 0);
+			} else if (f && f->icon) {
+				ui_draw_glyph_centered(s, f->icon, ox, oy, fg, e->glyph ? e->glyph : PB_APP_GRID);
+			}
+
+			/* Crisp #EA8383 coral running/focused indicator dot inward toward hub */
+			if (running) {
+				float dx = cx - ox, dy = cy - oy;
+				float len = sqrtf(dx * dx + dy * dy);
+				if (len > 1.0f) {
+					float dot_x = ox + (dx / len) * (orb_r + 7.5f);
+					float dot_y = oy + (dy / len) * (orb_r + 7.5f);
+					if (focused) {
+						/* Bright focused #EA8383 coral indicator with subtle highlight core */
+						ui_fill_circle(s, dot_x, dot_y, 3.2f, t->accent);
+						ui_fill_circle(s, dot_x, dot_y, 1.2f, t->text_primary);
+					} else {
+						/* Standard running #EA8383 coral indicator dot */
+						ui_fill_circle(s, dot_x, dot_y, 2.4f, t->accent);
+					}
+				}
 			}
 		}
 	}
 
-	/* Compact tooltip pill for hovered orb (hidden while context menu is open) */
-	if (!st->dock_ctx_open && f && f->sans_sm &&
+	/* Compact Matte-Dark tooltip pill for hovered orb (hidden while context menu is open) */
+	if (!st->dock_ctx.open && f && f->sans_sm &&
 	    st->dock_hover_idx >= 0 && st->dock_hover_idx < count) {
-		const char *lbl = st->dock_items[st->dock_hover_idx].label;
+		const dock_entry_t *he = &st->dock_entries[st->dock_hover_idx];
+		char lbl[80];
+		if (he->running && he->win_count > 1)
+			snprintf(lbl, sizeof(lbl), "%s (%d)", he->label, he->win_count);
+		else
+			snprintf(lbl, sizeof(lbl), "%s", he->label);
 		int lw = ui_measure_text(f->sans_sm, lbl);
 		int pw = lw + 16;
 		int ph = 22;
@@ -2914,59 +3253,8 @@ void dock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f)
 	}
 
 	/* Compact Matte-Dark right-click context menu */
-	if (st->dock_ctx_open && f) {
-		int mx = st->dock_ctx_x;
-		int my = st->dock_ctx_y;
-		ui_fill_round_rect(s, (float)mx, (float)my, (float)DOCK_CTX_W, (float)DOCK_CTX_H,
-		                   9.0f, t->bg_popover);
-		ui_stroke_round_rect(s, (float)mx, (float)my, (float)DOCK_CTX_W, (float)DOCK_CTX_H,
-		                     9.0f, 1.0f, t->accent_border);
-
-		bool can_left = (st->dock_ctx_item_idx > 0);
-		bool can_right = (st->dock_ctx_item_idx >= 0 && st->dock_ctx_item_idx + 1 < count);
-		const struct {
-			const char *label;
-			uint32_t glyph;
-			bool enabled;
-			bool accent;
-		} rows[4] = {
-			{ "Move Left",       PB_CHEVRON_LEFT,  can_left,  false },
-			{ "Move Right",      PB_CHEVRON_RIGHT, can_right, false },
-			{ "Unpin from Dock", PB_WIN_PIN,       true,      true  },
-			{ "Hide Dock",       PB_EYE_OFF,       true,      false },
-		};
-
-		ui_fill_rect(s, mx + 8, my + 84, DOCK_CTX_W - 16, 1, t->border);
-
-		for (int i = 0; i < 4; i++) {
-			int rx = mx + 4;
-			int ry = my + dock_ctx_row_y(i);
-			int rw = DOCK_CTX_W - 8;
-			int rh = 25;
-			bool hov = (st->dock_ctx_hover == i && rows[i].enabled);
-			if (hov) {
-				ui_fill_round_rect(s, (float)rx, (float)ry, (float)rw, (float)rh, 6.0f,
-				                   rows[i].accent ? t->accent : t->bg_surface_hover);
-			}
-			uint32_t fg;
-			if (!rows[i].enabled) {
-				fg = t->text_muted;
-			} else if (hov && rows[i].accent) {
-				fg = t->on_accent;
-			} else if (rows[i].accent) {
-				fg = t->accent;
-			} else {
-				fg = t->text_primary;
-			}
-			if (f->icon) {
-				ui_draw_glyph_centered(s, f->icon, (float)(rx + 13), (float)(ry + rh / 2),
-				                       fg, rows[i].glyph);
-			}
-			if (f->sans_sm) {
-				int ty = ry + rh / 2 + (f->sans_sm->ascent - f->sans_sm->descent) / 2;
-				ui_draw_text(s, f->sans_sm, rx + 25, ty, fg, rows[i].label);
-			}
-		}
+	if (st->dock_ctx.open && f) {
+		dock_ctx_render(&st->dock_ctx, s, f, t);
 	}
 }
 
@@ -2980,7 +3268,7 @@ bool dock_hit_orb(const shell_state_t *st, int x, int y, int buf_w, int buf_h, i
 	for (int slot = 0; slot < vis; slot++) {
 		float ox = 0.0f, oy = 0.0f, orb_r = DOCK_ORB_RADIUS;
 		dock_orb_pos(slot, vis, buf_w, buf_h, &ox, &oy, &orb_r);
-		float hit_r = orb_r + 2.0f;
+		float hit_r = orb_r + 2.5f;
 		float odx = (float)x - ox;
 		float ody = (float)y - oy;
 		if (odx * odx + ody * ody <= hit_r * hit_r) {
@@ -2995,24 +3283,106 @@ bool dock_hit_orb(const shell_state_t *st, int x, int y, int buf_w, int buf_h, i
 void dock_collapse(shell_state_t *st, bool require_leave_rearm)
 {
 	if (!st) return;
+	if (st->dock_mode == DOCK_MODE_VERTICAL) {
+		if (st->dock_ctx.open) dock_close_ctx_menu(st);
+		st->vdock.hovered = false;
+		st->vdock.hover_idx = -1;
+		st->vdock.pressed = false;
+		st->vdock.pressed_idx = -1;
+		if (st->vdock.wants_hide) {
+			st->vdock.revealed = false;
+		}
+		st->want_dock_redraw = true;
+		return;
+	}
 	if (require_leave_rearm)
 		st->dock_rearm_leave = true;
-	if (st->dock_expanded || st->dock_hover_idx != -1 || st->dock_ctx_open) {
+	if (st->dock_expanded || st->dock_hover_idx != -1 || st->dock_ctx.open) {
 		st->dock_expanded = false;
 		st->dock_hover_idx = -1;
-		st->dock_ctx_open = false;
-		st->dock_ctx_item_idx = -1;
-		st->dock_ctx_hover = -1;
+		dock_close_ctx_menu(st);
 		st->dock_dot_has_drawn = false;
 		st->want_dock_redraw = true;
 	}
 }
 
+static void vdock_pointer_move_impl(shell_state_t *st, int x, int y, int buf_w, int buf_h)
+{
+	vdock_state_t *vd = &st->vdock;
+	uint64_t now = shell_now_ms();
+
+	if (st->dock_ctx.open) {
+		int row = dock_ctx_hit_test(&st->dock_ctx, x, y);
+		if (row != st->dock_ctx.hover_row) {
+			st->dock_ctx.hover_row = row;
+			sync_legacy_ctx_fields(st);
+			st->want_dock_redraw = true;
+		}
+		vd->hovered = true;
+		vd->revealed = true;
+		vd->leave_ms = 0;
+		return;
+	}
+
+	/* Hot-edge reveal immediately when cursor touches right edge while tucked */
+	if (vd->wants_hide && !vd->revealed) {
+		if (x >= buf_w - VDOCK_HOT_EDGE_W - 2) {
+			vd->revealed = true;
+			vd->hovered = true;
+			vd->leave_ms = 0;
+			vd->ptr_y = (float)y;
+			ipc_wm_get_status(&st->wm);
+			dock_refresh_windows(st);
+			st->want_dock_redraw = true;
+		}
+		return;
+	}
+
+	vdock_layout_t lay;
+	vdock_compute_layout(st->dock_entries, st->dock_entry_count, st->dock_pinned_count,
+	                     vd, buf_w, buf_h, now, &lay);
+
+	int active_x0 = lay.pill_x - (int)roundf(VDOCK_ICON_BASE * (VDOCK_MAX_MAG - 1.0f)) - 12;
+	bool in_band = (x >= active_x0 && x <= buf_w &&
+	                y >= lay.pill_y - 12 && y <= lay.pill_y + lay.pill_h + 12);
+
+	if (in_band) {
+		bool was_hov = vd->hovered;
+		vd->hovered = true;
+		vd->revealed = true;
+		vd->leave_ms = 0;
+		if (!was_hov || fabsf(vd->ptr_y - (float)y) >= 1.0f) {
+			vd->ptr_y = (float)y;
+			st->want_dock_redraw = true;
+		}
+		int hit = vdock_hit_entry(st, x, y, buf_w, buf_h);
+		if (hit != vd->hover_idx) {
+			vd->hover_idx = hit;
+			vd->hover_since_ms = (hit >= 0) ? now : 0;
+			st->want_dock_redraw = true;
+		}
+	} else {
+		if (vd->hovered || vd->hover_idx != -1) {
+			vd->hovered = false;
+			vd->hover_idx = -1;
+			vd->hover_since_ms = 0;
+			if (vd->wants_hide && vd->leave_ms == 0)
+				vd->leave_ms = now;
+			st->want_dock_redraw = true;
+		}
+	}
+}
+
 void dock_pointer_move(shell_state_t *st, int x, int y, int buf_w, int buf_h)
 {
-	if (!st || st->dock_hidden) return;
+	if (!st || st->dock_mode == DOCK_MODE_OFF || st->dock_hidden) return;
 	st->dock_ptr_x = x;
 	st->dock_ptr_y = y;
+
+	if (st->dock_mode == DOCK_MODE_VERTICAL) {
+		vdock_pointer_move_impl(st, x, y, buf_w, buf_h);
+		return;
+	}
 
 	float dx = (float)buf_w - (float)x;
 	float dy = (float)buf_h - (float)y;
@@ -3027,20 +3397,22 @@ void dock_pointer_move(shell_state_t *st, int x, int y, int buf_w, int buf_h)
 			return;
 		if (dx >= 0.0f && dy >= 0.0f && dist <= DOCK_COLLAPSED_RADIUS) {
 			st->dock_expanded = true;
-			st->dock_ctx_open = false;
+			dock_close_ctx_menu(st);
 			ipc_wm_get_status(&st->wm);
+			dock_refresh_windows(st);
 			st->want_dock_redraw = true;
 		}
 		return;
 	}
 
-	if (st->dock_ctx_open) {
-		int row = dock_ctx_hit_row(st, x, y);
-		if (row != st->dock_ctx_hover) {
-			st->dock_ctx_hover = row;
+	if (st->dock_ctx.open) {
+		int row = dock_ctx_hit_test(&st->dock_ctx, x, y);
+		if (row != st->dock_ctx.hover_row) {
+			st->dock_ctx.hover_row = row;
+			sync_legacy_ctx_fields(st);
 			st->want_dock_redraw = true;
 		}
-		if (!dock_point_in_ctx_menu(st, x, y) &&
+		if (!dock_ctx_point_in(&st->dock_ctx, x, y) &&
 		    (dx < 0.0f || dy < 0.0f || dist > (DOCK_EXPANDED_RADIUS + 14.0f))) {
 			dock_collapse(st, false);
 		}
@@ -3066,14 +3438,78 @@ void dock_pointer_move(shell_state_t *st, int x, int y, int buf_w, int buf_h)
 void dock_pointer_leave(shell_state_t *st)
 {
 	if (!st) return;
+	if (st->dock_mode == DOCK_MODE_VERTICAL) {
+		if (st->dock_ctx.open) return; /* Stay open while context menu is open */
+		st->vdock.hovered = false;
+		st->vdock.hover_idx = -1;
+		st->vdock.hover_since_ms = 0;
+		st->vdock.pressed = false;
+		st->vdock.pressed_idx = -1;
+		if (st->vdock.wants_hide && st->vdock.leave_ms == 0)
+			st->vdock.leave_ms = shell_now_ms();
+		st->want_dock_redraw = true;
+		return;
+	}
 	st->dock_rearm_leave = false;
 	dock_collapse(st, false);
+}
+
+static void vdock_pointer_button_impl(shell_state_t *st, int x, int y, int buf_w, int buf_h,
+                                      uint32_t button, bool pressed)
+{
+	if (!pressed) {
+		if (st->vdock.pressed) {
+			st->vdock.pressed = false;
+			st->vdock.pressed_idx = -1;
+			st->want_dock_redraw = true;
+		}
+		return;
+	}
+
+	if (st->dock_ctx.open) {
+		if (dock_ctx_point_in(&st->dock_ctx, x, y)) {
+			if (button == BTN_CODE_LEFT) {
+				int row = dock_ctx_hit_test(&st->dock_ctx, x, y);
+				if (row >= 0)
+					dock_execute_ctx_row(st, row);
+			}
+			return;
+		}
+		dock_close_ctx_menu(st);
+		if (button == BTN_CODE_RIGHT) {
+			int hit = vdock_hit_entry(st, x, y, buf_w, buf_h);
+			if (hit >= 0) {
+				dock_open_ctx_menu(st, hit, x, y, buf_w, buf_h);
+			}
+		}
+		return;
+	}
+
+	int hit = vdock_hit_entry(st, x, y, buf_w, buf_h);
+	if (hit >= 0 && hit < st->dock_entry_count) {
+		if (button == BTN_CODE_RIGHT) {
+			dock_open_ctx_menu(st, hit, x, y, buf_w, buf_h);
+			return;
+		}
+		st->vdock.pressed = true;
+		st->vdock.pressed_idx = hit;
+		dock_execute_entry_click(st, hit, button);
+		st->want_dock_redraw = true;
+		return;
+	}
 }
 
 void dock_pointer_button(shell_state_t *st, int x, int y, int buf_w, int buf_h,
                          uint32_t button, bool pressed)
 {
-	if (!pressed || !st || st->dock_hidden) return;
+	if (!st || st->dock_mode == DOCK_MODE_OFF || st->dock_hidden) return;
+
+	if (st->dock_mode == DOCK_MODE_VERTICAL) {
+		vdock_pointer_button_impl(st, x, y, buf_w, buf_h, button, pressed);
+		return;
+	}
+
+	if (!pressed) return;
 
 	if (!st->dock_expanded) {
 		/* Clicking anywhere inside the collapsed quarter-circle expands the dock */
@@ -3083,48 +3519,21 @@ void dock_pointer_button(shell_state_t *st, int x, int y, int buf_w, int buf_h,
 		    (dx * dx + dy * dy) <= (DOCK_COLLAPSED_RADIUS + 1.0f) * (DOCK_COLLAPSED_RADIUS + 1.0f)) {
 			st->dock_rearm_leave = false;
 			st->dock_expanded = true;
-			st->dock_ctx_open = false;
+			dock_close_ctx_menu(st);
 			ipc_wm_get_status(&st->wm);
+			dock_refresh_windows(st);
 			st->want_dock_redraw = true;
 		}
 		return;
 	}
 
 	/* Handle active right-click context menu first */
-	if (st->dock_ctx_open) {
-		if (dock_point_in_ctx_menu(st, x, y)) {
+	if (st->dock_ctx.open) {
+		if (dock_ctx_point_in(&st->dock_ctx, x, y)) {
 			if (button == BTN_CODE_LEFT) {
-				int row = dock_ctx_hit_row(st, x, y);
-				int idx = st->dock_ctx_item_idx;
-				if (row == 0 && idx > 0) {
-					if (dock_config_move(&st->dock_cfg, idx, -1)) {
-						dock_config_save(&st->dock_cfg);
-						st->dock_item_count = dock_resolve_items(&st->dock_cfg, &st->apps,
-						                                         st->dock_items, DOCK_MAX_PINNED);
-						dock_normalize_scroll(st);
-					}
-					dock_close_ctx_menu(st);
-				} else if (row == 1 && idx >= 0 && idx + 1 < st->dock_item_count) {
-					if (dock_config_move(&st->dock_cfg, idx, +1)) {
-						dock_config_save(&st->dock_cfg);
-						st->dock_item_count = dock_resolve_items(&st->dock_cfg, &st->apps,
-						                                         st->dock_items, DOCK_MAX_PINNED);
-						dock_normalize_scroll(st);
-					}
-					dock_close_ctx_menu(st);
-				} else if (row == 2 && idx >= 0 && idx < st->dock_item_count) {
-					if (dock_config_unpin(&st->dock_cfg, st->dock_items[idx].id)) {
-						dock_config_save(&st->dock_cfg);
-						st->dock_item_count = dock_resolve_items(&st->dock_cfg, &st->apps,
-						                                         st->dock_items, DOCK_MAX_PINNED);
-						dock_normalize_scroll(st);
-						if (st->active_view == VIEW_APP_MENU)
-							st->want_redraw = true;
-					}
-					dock_close_ctx_menu(st);
-				} else if (row == 3) {
-					dock_set_hidden(st, true);
-				}
+				int row = dock_ctx_hit_test(&st->dock_ctx, x, y);
+				if (row >= 0)
+					dock_execute_ctx_row(st, row);
 			}
 			return;
 		}
@@ -3134,7 +3543,7 @@ void dock_pointer_button(shell_state_t *st, int x, int y, int buf_w, int buf_h,
 			int slot = -1;
 			if (dock_hit_orb(st, x, y, buf_w, buf_h, &slot) && slot >= 0) {
 				int idx = dock_item_for_slot(st, slot);
-				if (idx >= 0 && idx < st->dock_item_count) {
+				if (idx >= 0 && idx < st->dock_entry_count) {
 					dock_open_ctx_menu(st, idx, x, y, buf_w, buf_h);
 					return;
 				}
@@ -3146,29 +3555,18 @@ void dock_pointer_button(shell_state_t *st, int x, int y, int buf_w, int buf_h,
 	int slot = -1;
 	if (dock_hit_orb(st, x, y, buf_w, buf_h, &slot) && slot >= 0) {
 		int idx = dock_item_for_slot(st, slot);
-		if (idx >= 0 && idx < st->dock_item_count) {
+		if (idx >= 0 && idx < st->dock_entry_count) {
 			if (button == BTN_CODE_RIGHT) {
 				dock_open_ctx_menu(st, idx, x, y, buf_w, buf_h);
 				return;
 			}
-			const dock_resolved_item_t *it = &st->dock_items[idx];
-			if (it->open_view != VIEW_NONE) {
-				st->want_open_view = (shell_view_t)it->open_view;
-			} else if (button == BTN_CODE_LEFT && ipc_wm_app_is_running(&st->wm, it->id)) {
-				char cmd[96];
-				snprintf(cmd, sizeof(cmd), "focus app %s", it->id);
-				if (!ipc_wm_send_cmd(cmd, NULL, 0) && it->cmd[0])
-					ipc_spawn_cmd(it->cmd);
-			} else if (it->cmd[0]) {
-				ipc_spawn_cmd(it->cmd);
-			}
+			dock_execute_entry_click(st, idx, button);
 			dock_collapse(st, false);
 			return;
 		}
 	}
 
-	/* Clicking ANYWHERE except the circular app icon orbs (inner hub, empty fan background,
-	 * arc ring, tooltip, or outside) immediately collapses the dock! */
+	/* Clicking ANYWHERE except the circular app icon orbs collapses the dock */
 	float dx = (float)buf_w - (float)x;
 	float dy = (float)buf_h - (float)y;
 	bool near_corner = (dx >= 0.0f && dy >= 0.0f &&
@@ -3178,16 +3576,35 @@ void dock_pointer_button(shell_state_t *st, int x, int y, int buf_w, int buf_h,
 
 void dock_pointer_scroll(shell_state_t *st, int delta_steps)
 {
-	if (!st || !st->dock_expanded || st->dock_hidden || delta_steps == 0)
-		return;
-	if (st->dock_ctx_open)
-		dock_close_ctx_menu(st);
-	if (st->dock_item_count <= DOCK_VISIBLE_SLOTS)
+	if (!st || st->dock_mode == DOCK_MODE_OFF || st->dock_hidden || delta_steps == 0)
 		return;
 
-	st->dock_scroll = (st->dock_scroll + delta_steps) % st->dock_item_count;
+	if (st->dock_mode == DOCK_MODE_VERTICAL) {
+		if (st->dock_ctx.open) dock_close_ctx_menu(st);
+		int sh = vdock_desired_surface_height(st->dock_entry_count, st->dock_pinned_count,
+		                                      st->vdock.out_h, st->vdock.bar_h);
+		vdock_layout_t lay;
+		vdock_compute_layout(st->dock_entries, st->dock_entry_count, st->dock_pinned_count,
+		                     &st->vdock, VDOCK_SURF_W, sh, shell_now_ms(), &lay);
+		int prev = st->vdock.scroll_px;
+		st->vdock.scroll_px += delta_steps * 36;
+		if (st->vdock.scroll_px < 0) st->vdock.scroll_px = 0;
+		if (st->vdock.scroll_px > lay.max_scroll) st->vdock.scroll_px = lay.max_scroll;
+		if (st->vdock.scroll_px != prev)
+			st->want_dock_redraw = true;
+		return;
+	}
+
+	if (!st->dock_expanded)
+		return;
+	if (st->dock_ctx.open)
+		dock_close_ctx_menu(st);
+	if (st->dock_entry_count <= DOCK_VISIBLE_SLOTS)
+		return;
+
+	st->dock_scroll = (st->dock_scroll + delta_steps) % st->dock_entry_count;
 	if (st->dock_scroll < 0)
-		st->dock_scroll += st->dock_item_count;
+		st->dock_scroll += st->dock_entry_count;
 	st->dock_orbit = (float)st->dock_scroll;
 
 	/* Update hovered item & tooltip immediately if pointer rests over a chamber orb */
@@ -3203,11 +3620,30 @@ void dock_pointer_scroll(shell_state_t *st, int delta_steps)
 
 bool dock_key_event(shell_state_t *st, uint32_t keysym)
 {
-	if (!st || !st->dock_expanded || st->dock_hidden)
+	if (!st || st->dock_mode == DOCK_MODE_OFF || st->dock_hidden)
+		return false;
+
+	if (st->dock_mode == DOCK_MODE_VERTICAL) {
+		if (keysym == XKB_KEY_Escape && st->dock_ctx.open) {
+			dock_close_ctx_menu(st);
+			return true;
+		}
+		if (keysym == XKB_KEY_Up) {
+			dock_pointer_scroll(st, -1);
+			return true;
+		}
+		if (keysym == XKB_KEY_Down) {
+			dock_pointer_scroll(st, +1);
+			return true;
+		}
+		return false;
+	}
+
+	if (!st->dock_expanded)
 		return false;
 
 	if (keysym == XKB_KEY_Escape) {
-		if (st->dock_ctx_open)
+		if (st->dock_ctx.open)
 			dock_close_ctx_menu(st);
 		else
 			dock_collapse(st, false);

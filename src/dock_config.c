@@ -61,10 +61,76 @@ void dock_config_path(char *out, size_t cap)
 	}
 }
 
+const char *dock_mode_name(dock_mode_t mode)
+{
+	switch (mode) {
+	case DOCK_MODE_VERTICAL: return "vertical";
+	case DOCK_MODE_OFF:      return "off";
+	case DOCK_MODE_CORNER:
+	default:                 return "corner";
+	}
+}
+
+const char *dock_mode_label(dock_mode_t mode)
+{
+	switch (mode) {
+	case DOCK_MODE_VERTICAL: return "Vertical";
+	case DOCK_MODE_OFF:      return "Off";
+	case DOCK_MODE_CORNER:
+	default:                 return "Corner";
+	}
+}
+
+bool dock_mode_parse(const char *str, dock_mode_t *out)
+{
+	if (!str || !*str) return false;
+	if (strcasecmp(str, "corner") == 0 || strcasecmp(str, "radial") == 0) {
+		if (out) *out = DOCK_MODE_CORNER;
+		return true;
+	}
+	if (strcasecmp(str, "vertical") == 0 || strcasecmp(str, "right") == 0 ||
+	    strcasecmp(str, "side") == 0) {
+		if (out) *out = DOCK_MODE_VERTICAL;
+		return true;
+	}
+	if (strcasecmp(str, "off") == 0 || strcasecmp(str, "hidden") == 0 ||
+	    strcasecmp(str, "none") == 0) {
+		if (out) *out = DOCK_MODE_OFF;
+		return true;
+	}
+	return false;
+}
+
+dock_mode_t dock_mode_next(dock_mode_t mode)
+{
+	switch (mode) {
+	case DOCK_MODE_CORNER:   return DOCK_MODE_VERTICAL;
+	case DOCK_MODE_VERTICAL: return DOCK_MODE_OFF;
+	case DOCK_MODE_OFF:
+	default:                 return DOCK_MODE_CORNER;
+	}
+}
+
+void dock_config_set_mode(dock_config_t *cfg, dock_mode_t mode)
+{
+	if (!cfg) return;
+	if (mode != DOCK_MODE_CORNER && mode != DOCK_MODE_VERTICAL && mode != DOCK_MODE_OFF)
+		mode = DOCK_MODE_CORNER;
+	if (mode != DOCK_MODE_OFF)
+		cfg->last_active_mode = mode;
+	else if (cfg->last_active_mode != DOCK_MODE_CORNER &&
+	         cfg->last_active_mode != DOCK_MODE_VERTICAL)
+		cfg->last_active_mode = DOCK_MODE_CORNER;
+	cfg->dock_mode = mode;
+	cfg->dock_hidden = (mode == DOCK_MODE_OFF);
+}
+
 void dock_config_defaults(dock_config_t *cfg)
 {
 	if (!cfg) return;
 	memset(cfg, 0, sizeof(*cfg));
+	cfg->dock_mode = DOCK_MODE_CORNER;
+	cfg->last_active_mode = DOCK_MODE_CORNER;
 	cfg->dock_hidden = false;
 	static const char *DEFAULTS[5] = {
 		"foot", "firefox", "thunar", "ee", "settings"
@@ -153,6 +219,11 @@ bool dock_config_parse(const char *text, dock_config_t *cfg)
 	}
 
 	bool saw_pinned_key = false;
+	bool saw_mode_key = false;
+	cfg->dock_mode = DOCK_MODE_CORNER;
+	cfg->last_active_mode = DOCK_MODE_CORNER;
+	cfg->dock_hidden = false;
+
 	const char *p = text;
 	while (*p) {
 		const char *nl = strchr(p, '\n');
@@ -178,10 +249,19 @@ bool dock_config_parse(const char *text, dock_config_t *cfg)
 				size_t vlen = strlen(v);
 				while (vlen > 0 && isspace((unsigned char)v[vlen - 1])) v[--vlen] = '\0';
 
-				if (strcmp(k, "dock_hidden") == 0 || strcmp(k, "hidden") == 0) {
-					cfg->dock_hidden = (strcmp(v, "1") == 0 ||
-					                    strcasecmp(v, "true") == 0 ||
-					                    strcasecmp(v, "yes") == 0);
+				if (strcmp(k, "dock_mode") == 0 || strcmp(k, "mode") == 0) {
+					dock_mode_t m = DOCK_MODE_CORNER;
+					if (dock_mode_parse(v, &m)) {
+						saw_mode_key = true;
+						dock_config_set_mode(cfg, m);
+					}
+				} else if (strcmp(k, "dock_hidden") == 0 || strcmp(k, "hidden") == 0) {
+					bool hid = (strcmp(v, "1") == 0 ||
+					            strcasecmp(v, "true") == 0 ||
+					            strcasecmp(v, "yes") == 0);
+					if (!saw_mode_key) {
+						dock_config_set_mode(cfg, hid ? DOCK_MODE_OFF : DOCK_MODE_CORNER);
+					}
 				} else if (strcmp(k, "pinned") == 0) {
 					saw_pinned_key = true;
 					cfg->pinned_count = 0;
@@ -205,9 +285,11 @@ bool dock_config_parse(const char *text, dock_config_t *cfg)
 	}
 
 	if (!saw_pinned_key) {
-		bool hidden = cfg->dock_hidden;
+		dock_mode_t mode = cfg->dock_mode;
+		dock_mode_t last_active = cfg->last_active_mode;
 		dock_config_defaults(cfg);
-		cfg->dock_hidden = hidden;
+		cfg->last_active_mode = last_active;
+		dock_config_set_mode(cfg, mode);
 	}
 	return true;
 }
@@ -215,11 +297,14 @@ bool dock_config_parse(const char *text, dock_config_t *cfg)
 int dock_config_format(const dock_config_t *cfg, char *out, size_t cap)
 {
 	if (!cfg || !out || cap == 0) return 0;
+	dock_mode_t eff_mode = cfg->dock_hidden ? DOCK_MODE_OFF : cfg->dock_mode;
 	int off = snprintf(out, cap,
 		"# Curve Shell Dock Configuration\n"
+		"dock_mode=%s\n"
 		"dock_hidden=%d\n"
 		"pinned=",
-		cfg->dock_hidden ? 1 : 0);
+		dock_mode_name(eff_mode),
+		eff_mode == DOCK_MODE_OFF ? 1 : 0);
 	if (off < 0 || (size_t)off >= cap) return (int)cap - 1;
 
 	for (int i = 0; i < cfg->pinned_count; i++) {

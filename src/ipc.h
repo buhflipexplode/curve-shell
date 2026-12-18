@@ -64,10 +64,38 @@ typedef struct quick_state {
 	char kernel_rel[96];
 } quick_state_t;
 
+#define WM_MAX_WINDOWS 128
+
+typedef struct wm_window {
+	uint64_t id;
+	int ws;
+	bool focused;
+	bool minimized;
+	bool maximized;
+	bool fullscreen;
+	bool floating;
+	int x;
+	int y;
+	int w;
+	int h;
+	char app_id[64];
+	char title[128];
+} wm_window_t;
+
+typedef struct wm_window_list {
+	wm_window_t items[WM_MAX_WINDOWS];
+	int count;
+} wm_window_list_t;
+
 /* CurveWM UNIX socket IPC (matching shell-wm contract #475) */
 bool ipc_find_wm_socket(char *out, size_t cap);
 void ipc_wm_status_parse(const char *kv_text, wm_status_t *st);
 bool ipc_wm_get_status(wm_status_t *st);
+void ipc_wm_windows_parse(const char *kv_text, wm_window_list_t *out);
+bool ipc_wm_list_windows(wm_window_list_t *out);
+bool ipc_wm_focus_window(uint64_t id);
+bool ipc_wm_minimize_window(uint64_t id, const char *mode);
+bool ipc_wm_close_window(uint64_t id);
 bool ipc_wm_parse_cursor_pos(const char *reply, int *out_x, int *out_y,
                              int *out_ox, int *out_oy, int *out_ow, int *out_oh);
 bool ipc_wm_get_cursor_pos(int *out_x, int *out_y,

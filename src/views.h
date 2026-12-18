@@ -5,6 +5,7 @@
 #include "audio.h"
 #include "desktop_apps.h"
 #include "dock_config.h"
+#include "dock_smart.h"
 #include "ipc.h"
 #include "notif.h"
 #include "notif_dbus.h"
@@ -34,6 +35,7 @@ typedef struct shell_state {
 	bool theme_override_light;
 
 	wm_status_t wm;
+	wm_window_list_t wm_wins;
 	quick_state_t qs;
 	desktop_app_list_t apps;
 	wallpaper_list_t wallpapers;
@@ -98,15 +100,19 @@ typedef struct shell_state {
 	uint64_t last_outside_dismiss_ms;
 	shell_view_t last_outside_dismiss_view;
 
-	/* Radial Corner Dock state */
+	/* Unified 3-Mode Dock state (Corner Revolver + Right-Edge Vertical + Off) */
 	dock_config_t dock_cfg;
+	dock_mode_t dock_mode;
 	dock_resolved_item_t dock_items[DOCK_MAX_PINNED];
-	int dock_item_count;
-	bool dock_hidden;
+	int dock_item_count;   /* tracks dock_entry_count for revolver compat */
+	dock_entry_t dock_entries[DOCK_MAX_ENTRIES];
+	int dock_entry_count;  /* pinned + running unpinned apps */
+	int dock_pinned_count; /* count of leading pinned entries before divider */
+	bool dock_hidden;      /* always == (dock_mode == DOCK_MODE_OFF) */
 	bool dock_expanded;
 	bool dock_rearm_leave; /* wait for pointer to leave corner after click-to-collapse */
-	int dock_hover_idx;    /* -1 or 0..dock_item_count-1 (resolved index in dock_items[]) */
-	int dock_scroll;       /* revolver cylinder rotation offset (0..dock_item_count-1) */
+	int dock_hover_idx;    /* -1 or 0..dock_entry_count-1 */
+	int dock_scroll;       /* revolver cylinder rotation offset (0..dock_entry_count-1) */
 	float dock_orbit;      /* mirrored float rotation offset */
 	int dock_ptr_x;
 	int dock_ptr_y;
@@ -120,12 +126,16 @@ typedef struct shell_state {
 	float dock_dot_drawn_dy;
 	bool  dock_dot_has_drawn;
 
-	/* Expanded radial dock right-click context menu */
+	/* Unified right-click context menu (Corner & Vertical modes) */
+	dock_ctx_menu_t dock_ctx;
 	bool dock_ctx_open;
-	int  dock_ctx_item_idx; /* index in dock_items[] */
+	int  dock_ctx_item_idx; /* index in dock_entries[] */
 	int  dock_ctx_x;
 	int  dock_ctx_y;
-	int  dock_ctx_hover;    /* -1 or 0..3 */
+	int  dock_ctx_hover;
+
+	/* Right-edge Vertical Dock state */
+	vdock_state_t vdock;
 
 	/* Output request flags from view actions */
 	bool want_dismiss;
@@ -196,7 +206,21 @@ void view_key_event(shell_state_t *st, uint32_t keysym, const char *utf8);
 #define DOCK_CTX_H            118
 
 void dock_reload_config(shell_state_t *st);
+void dock_set_mode(shell_state_t *st, dock_mode_t mode);
+void dock_cycle_mode(shell_state_t *st);
 void dock_set_hidden(shell_state_t *st, bool hidden);
+void dock_rebuild_entries(shell_state_t *st);
+void dock_refresh_windows(shell_state_t *st);
+void dock_execute_entry_click(shell_state_t *st, int entry_idx, uint32_t button);
+void dock_execute_ctx_row(shell_state_t *st, int row_idx);
+bool dock_needs_fast_tick(const shell_state_t *st);
+void dock_draw_entry_icon(const dock_entry_t *entry, ui_surface_t *s,
+                          const ui_fonts_t *f, const curve_theme_t *t,
+                          int ix, int iy, int sz, bool hovered, bool pressed,
+                          int clip_y0, int clip_y1);
+void vdock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *fonts);
+int  vdock_hit_entry(const shell_state_t *st, int x, int y, int buf_w, int buf_h);
+bool vdock_tick(shell_state_t *st, uint64_t now_ms);
 int  dock_visible_count(const shell_state_t *st);
 int  dock_item_for_slot(const shell_state_t *st, int slot);
 void dock_orb_position(const shell_state_t *st, int slot, int buf_w, int buf_h,
