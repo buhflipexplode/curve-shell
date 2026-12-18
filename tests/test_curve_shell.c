@@ -634,6 +634,175 @@ static void test_filter_typing_backspace_and_search_status(void)
 	printf("PASS: test_filter_typing_backspace_and_search_status\n");
 }
 
+static int g_fake_audio_calls = 0;
+static char g_last_audio_cmd[256];
+
+static int fake_audio_runner(char *const argv[], char *out, size_t cap)
+{
+	g_fake_audio_calls++;
+	g_last_audio_cmd[0] = '\0';
+	for (int i = 0; argv[i]; i++) {
+		size_t cur = strlen(g_last_audio_cmd);
+		snprintf(g_last_audio_cmd + cur, sizeof(g_last_audio_cmd) - cur,
+		         "%s%s", i > 0 ? " " : "", argv[i]);
+	}
+	if (out && cap) out[0] = '\0';
+	return 0;
+}
+
+static void test_qs_mic_and_audio_switcher(void)
+{
+	shell_state_t st;
+	shell_state_init(&st);
+	audio_set_runner(fake_audio_runner);
+
+	/* Case 1: 0 real mics -> compact card height without Microphone row */
+	memset(&st.audio, 0, sizeof(st.audio));
+	st.active_view = VIEW_QUICK_SETTINGS;
+	int x0, y0, w0, h0;
+	view_card_rect(&st, 1280, 720, &x0, &y0, &w0, &h0);
+	assert(w0 == 300);
+	assert(h0 == 402); /* exact legacy height with 0 audio devices */
+	assert(!audio_has_mic(&st.audio));
+
+	/* Case 2: 1 sink + 2 real mics + 2 cards (1 sleeping) -> mic slider + selectors */
+	st.audio.have_pactl = true;
+	st.audio.card_count = 2;
+	snprintf(st.audio.cards[0].name, sizeof(st.audio.cards[0].name), "alsa_card.wave3");
+	snprintf(st.audio.cards[0].desc, sizeof(st.audio.cards[0].desc), "Elgato Wave:3");
+	snprintf(st.audio.cards[0].active, sizeof(st.audio.cards[0].active), "output:analog-stereo+input:mono-fallback");
+	st.audio.cards[0].profile_count = 2;
+	snprintf(st.audio.cards[0].profiles[0].name, sizeof(st.audio.cards[0].profiles[0].name), "output:analog-stereo+input:mono-fallback");
+	snprintf(st.audio.cards[0].profiles[0].desc, sizeof(st.audio.cards[0].profiles[0].desc), "Analog Stereo + Mono Input");
+	st.audio.cards[0].profiles[0].sinks = 1; st.audio.cards[0].profiles[0].sources = 1; st.audio.cards[0].profiles[0].available = true;
+	snprintf(st.audio.cards[0].profiles[1].name, sizeof(st.audio.cards[0].profiles[1].name), "pro-audio");
+	snprintf(st.audio.cards[0].profiles[1].desc, sizeof(st.audio.cards[0].profiles[1].desc), "Pro Audio");
+	st.audio.cards[0].profiles[1].sinks = 1; st.audio.cards[0].profiles[1].sources = 1; st.audio.cards[0].profiles[1].available = true;
+
+	snprintf(st.audio.cards[1].name, sizeof(st.audio.cards[1].name), "alsa_card.alc1220");
+	snprintf(st.audio.cards[1].desc, sizeof(st.audio.cards[1].desc), "HD-Audio Generic");
+	snprintf(st.audio.cards[1].active, sizeof(st.audio.cards[1].active), "off");
+	st.audio.cards[1].profile_count = 1;
+	snprintf(st.audio.cards[1].profiles[0].name, sizeof(st.audio.cards[1].profiles[0].name), "output:analog-stereo+input:analog-stereo");
+	snprintf(st.audio.cards[1].profiles[0].desc, sizeof(st.audio.cards[1].profiles[0].desc), "Analog Stereo Duplex");
+	st.audio.cards[1].profiles[0].sinks = 1; st.audio.cards[1].profiles[0].sources = 1; st.audio.cards[1].profiles[0].priority = 6565;
+
+	st.audio.sink_count = 1;
+	snprintf(st.audio.sinks[0].name, sizeof(st.audio.sinks[0].name), "alsa_output.wave3");
+	snprintf(st.audio.sinks[0].desc, sizeof(st.audio.sinks[0].desc), "Elgato Wave 3 Analog Stereo");
+	snprintf(st.audio.sinks[0].card_name, sizeof(st.audio.sinks[0].card_name), "alsa_card.wave3");
+	st.audio.sinks[0].card = 0; st.audio.sinks[0].vol_pct = 50; st.audio.sinks[0].is_default = true;
+
+	st.audio.source_count = 2;
+	snprintf(st.audio.sources[0].name, sizeof(st.audio.sources[0].name), "alsa_input.nyk");
+	snprintf(st.audio.sources[0].desc, sizeof(st.audio.sources[0].desc), "NYK NEMESIS Analog Stereo");
+	st.audio.sources[0].card = -1; st.audio.sources[0].vol_pct = 80; st.audio.sources[0].is_default = true;
+	snprintf(st.audio.sources[1].name, sizeof(st.audio.sources[1].name), "alsa_input.wave3");
+	snprintf(st.audio.sources[1].desc, sizeof(st.audio.sources[1].desc), "Elgato Wave 3 Mono");
+	st.audio.sources[1].card = 0; st.audio.sources[1].vol_pct = 100; st.audio.sources[1].muted = true;
+
+	int x1, y1, w1, h1;
+	view_card_rect(&st, 1280, 720, &x1, &y1, &w1, &h1);
+	assert(audio_has_mic(&st.audio));
+	assert(h1 > h0 + 100); /* mic slider + output/input selectors */
+
+	/* Click mic mute button at (18, 350+24) */
+	g_fake_audio_calls = 0;
+	view_pointer_button(&st, 18, 374, 1, true);
+	view_pointer_button(&st, 18, 374, 1, false);
+	assert(g_fake_audio_calls > 0);
+	assert(st.audio.sources[0].muted == true);
+	assert(strstr(g_last_audio_cmd, "set-source-mute") != NULL);
+
+	/* Scroll wheel on mic slider changes volume */
+	st.hover_y = 374;
+	view_pointer_scroll(&st, -1); /* up -> +5% */
+	assert(st.audio.sources[0].vol_pct == 85);
+	assert(strstr(g_last_audio_cmd, "set-source-volume") != NULL);
+
+	/* Expand Output selector -> card height grows cleanly */
+	assert(qs_audio_activate(&st, QS_ID_OUT_SELECT));
+	assert(st.qs_expand == QS_EXPAND_OUTPUT);
+	int h_exp = 0;
+	view_card_rect(&st, 1280, 720, NULL, NULL, NULL, &h_exp);
+	assert(h_exp > h1);
+
+	/* Small viewport clamps card height and enables scroll */
+	int h_small = 0;
+	view_card_rect(&st, 1280, 500, NULL, NULL, NULL, &h_small);
+	assert(h_small <= 500 - 46 - 8);
+	st.hover_y = 100; /* outside sliders -> scrolls QS body */
+	view_pointer_scroll(&st, 2);
+	assert(st.qs_scroll > 0);
+
+	/* Keyboard navigation focuses sliders & audio controls */
+	view_key_event(&st, XKB_KEY_Down, "");
+	assert(st.qs_focus == 401);
+	view_key_event(&st, XKB_KEY_Down, "");
+	assert(st.qs_focus == 403);
+	view_key_event(&st, XKB_KEY_Right, "");
+	assert(st.audio.sources[0].vol_pct == 90);
+
+	audio_set_runner(NULL);
+	shell_state_fini(&st);
+	printf("PASS: test_qs_mic_and_audio_switcher\n");
+}
+
+static void test_notifications_view_and_anchor(void)
+{
+	char tmpdir[] = "/tmp/p32-shell-notif-ui-XXXXXX";
+	assert(mkdtemp(tmpdir) != NULL);
+	setenv("XDG_RUNTIME_DIR", tmpdir, 1);
+	setenv("CURVE_SHELL_MAKOCTL", "/bin/true", 1);
+
+	notif_paths_t np;
+	notif_paths_get(&np);
+	notif_store_t seed;
+	notif_store_init(&seed);
+	notif_store_add(&seed, "App1", "First Alert", "Body one", 1, "", 0, 1700000100);
+	notif_store_add(&seed, "App2", "Second Alert", "Body two", 2, "", 0, 1700000200);
+	assert(notif_save(&np, &seed));
+
+	shell_state_t st;
+	shell_state_init(&st);
+	char reply[128];
+	bool quit = false;
+
+	/* Open via IPC with anchor_x=412 -> marks unread=0 and anchors at x=412 */
+	shell_handle_ipc_command(&st, "toggle notifications 412\n", reply, sizeof(reply), &quit);
+	assert(st.active_view == VIEW_NOTIFICATIONS);
+	assert(strncmp(reply, "OK notifications", 16) == 0);
+	assert(st.notif.count == 2);
+	assert(st.notif.unread == 0);
+
+	int cx, cy, cw, ch;
+	view_card_rect(&st, 1280, 720, &cx, &cy, &cw, &ch);
+	assert(cx == 412 && cw == NOTIF_MENU_W && ch > 160);
+
+	/* Anchor near right edge clamps cleanly within output */
+	st.notif_anchor_x = 1200;
+	view_card_rect(&st, 1280, 720, &cx, &cy, &cw, &ch);
+	assert(cx + cw <= 1280 - 8);
+
+	/* Keyboard 'd' toggles DND, Delete dismisses selected item, 'c' clears all */
+	view_key_event(&st, XKB_KEY_d, "d");
+	assert(st.notif.dnd == true);
+	view_key_event(&st, XKB_KEY_Delete, "");
+	assert(st.notif.count == 1);
+	view_key_event(&st, XKB_KEY_c, "c");
+	assert(st.notif.count == 0);
+
+	shell_handle_ipc_command(&st, "notif-status\n", reply, sizeof(reply), &quit);
+	assert(strstr(reply, "unread=0 dnd=1 total=0") != NULL);
+
+	shell_state_fini(&st);
+	unlink(np.tsv);
+	unlink(np.state);
+	unlink(np.lock);
+	rmdir(tmpdir);
+	printf("PASS: test_notifications_view_and_anchor\n");
+}
+
 int main(void)
 {
 	test_calendar_math();
@@ -646,6 +815,8 @@ int main(void)
 	test_dock_click_outside_orbs_collapses();
 	test_ws_autoclose_shortcuts_and_xcursor();
 	test_filter_typing_backspace_and_search_status();
-	printf("ALL CURVE-SHELL 0.2.3 UNIT TESTS PASSED\n");
+	test_qs_mic_and_audio_switcher();
+	test_notifications_view_and_anchor();
+	printf("ALL CURVE-SHELL 0.2.4 UNIT TESTS PASSED\n");
 	return 0;
 }

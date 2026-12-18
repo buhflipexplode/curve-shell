@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: 0BSD
-.Dd December 17, 2026
+.Dd December 18, 2026
 .Dt CURVE-SHELL 1
 .Os Curve Linux
 .Sh NAME
@@ -13,8 +13,12 @@
 .Op Fl -calendar
 .Op Fl -quick-settings
 .Op Fl -wallpaper
+.Op Fl -notifications
 .Op Fl -dock
 .Op Fl -toggle Ar view
+.Op Fl -anchor-x Ar px
+.Op Fl -notif-dnd-toggle
+.Op Fl -notif-clear
 .Op Fl -hide
 .Op Fl -collapse-dock
 .Op Fl -expand-dock
@@ -64,9 +68,31 @@ pill
 .Pq via Xr curve-logout 1 ,
 2x3 Quick Toggle tiles
 .Pq Wi-Fi, Bluetooth, Firewall, Quiet/DND, Auto-Tile, and unified Theme via curve-theme toggle ,
-a Wallpaper Picker launcher card, and interactive Volume and monitor Brightness
-sliders
-.Pq via Xr curve-hotkey 1 .
+a Wallpaper Picker launcher card, interactive Volume, Microphone
+.Pq automatically shown whenever at least one real input source exists ,
+and monitor Brightness sliders, plus expandable Speaker and Microphone
+device and card-profile switchers
+.Pq via Xr pactl 1 and Xr wpctl 1 .
+.It Fl -notifications
+Toggle or display the 360px Notification Center popover showing recent
+desktop notifications with timestamps, per-item dismiss buttons, Do Not
+Disturb toggle, and Clear All.
+Opening the panel resets the unread badge in
+.Pa $XDG_RUNTIME_DIR/curve-notifications.state .
+.It Fl -anchor-x Ar px
+Position the Notification Center popover horizontally at
+.Ar px
+logical pixels (clamped to the active monitor), matching the Notification
+Pill edge in
+.Xr curvewm 1 .
+.It Fl -notif-dnd-toggle
+Toggle Do Not Disturb in
+.Pa $XDG_RUNTIME_DIR/curve-notifications.state ,
+synchronize with
+.Xr makoctl 1
+when available, and notify the running daemon and window manager.
+.It Fl -notif-clear
+Clear stored notification history and reset unread count to zero.
 .It Fl -wallpaper
 Toggle or display the 356px Wallpaper Picker popover recursively scanning
 .Pa ~/Pictures/Wallpaper ,
@@ -80,7 +106,7 @@ switching via
 Run only the bottom-right Quadrant-2 radial hot-corner dock.
 .It Fl -toggle Ar view
 Toggle a named view
-.Pq Cm app-menu , Cm window-menu , Cm calendar , Cm quick-settings , No or Cm wallpaper .
+.Pq Cm app-menu , Cm window-menu , Cm calendar , Cm quick-settings , Cm wallpaper , No or Cm notifications .
 .It Fl -hide
 Dismiss any open popover and collapse the radial dock in the active daemon.
 .It Fl -collapse-dock
@@ -106,6 +132,8 @@ Print usage summary and exit.
 .It Ev XDG_RUNTIME_DIR
 Directory containing
 .Pa curve-shell.sock ,
+.Pa curve-notifications.state ,
+.Pa curve-notifications.tsv ,
 .Pa curvewm.sock ,
 and
 .Pa curvewm-x11.sock .

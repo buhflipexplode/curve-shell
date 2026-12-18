@@ -7,7 +7,7 @@ PKG_CONFIG ?= pkg-config
 WAYLAND_SCANNER ?= wayland-scanner
 CC ?= cc
 
-PKGS = wayland-client xcb xcb-shape xcb-randr xcb-render xcb-keysyms xkbcommon pixman-1 fcft libpng
+PKGS = wayland-client xcb xcb-shape xcb-randr xcb-render xcb-keysyms xkbcommon pixman-1 fcft libpng dbus-1
 LAYER_SHELL_XML = protocols/wlr-layer-shell-unstable-v1.xml
 
 CFLAGS ?= -O2
@@ -18,7 +18,8 @@ GEN_FILES = xdg-shell-client-protocol.h xdg-shell-protocol.c \
 	wlr-layer-shell-unstable-v1-client-protocol.h \
 	wlr-layer-shell-unstable-v1-protocol.c
 
-CORE_SRCS = src/theme.c src/ui_draw.c src/ipc.c src/desktop_apps.c src/wallpapers.c src/views.c
+CORE_SRCS = src/theme.c src/ui_draw.c src/ipc.c src/desktop_apps.c src/wallpapers.c \
+	src/audio.c src/notif.c src/notif_dbus.c src/view_audio.c src/view_notif.c src/views.c
 BACKEND_SRCS = src/backend_wayland.c src/backend_x11.c src/main.c
 PROTO_SRCS = xdg-shell-protocol.c wlr-layer-shell-unstable-v1-protocol.c
 
@@ -48,8 +49,18 @@ test_curve_shell: tests/test_curve_shell.c $(CORE_SRCS)
 		-o $@ tests/test_curve_shell.c $(CORE_SRCS) \
 		$(LDFLAGS) $$($(PKG_CONFIG) --libs $(PKGS)) -lm -ldl
 
-check: curve-shell test_curve_shell
+test_audio: tests/test_audio.c src/audio.c
+	$(CC) $(BASE_CFLAGS) -o $@ tests/test_audio.c src/audio.c $(LDFLAGS)
+
+test_notif: tests/test_notif.c src/notif.c src/notif_dbus.c src/ipc.c
+	$(CC) $(BASE_CFLAGS) $$($(PKG_CONFIG) --cflags dbus-1) \
+		-o $@ tests/test_notif.c src/notif.c src/notif_dbus.c src/ipc.c \
+		$(LDFLAGS) $$($(PKG_CONFIG) --libs dbus-1)
+
+check: curve-shell test_curve_shell test_audio test_notif
 	./test_curve_shell
+	./test_audio
+	./test_notif
 	./curve-shell --help >/dev/null
 	./curve-shell --version >/dev/null
 	./bin/curve-palette --help >/dev/null
@@ -72,6 +83,6 @@ install: curve-shell
 		$(DESTDIR)$(PREFIX)/share/licenses/curve-shell/wlr-layer-shell-unstable-v1.xml
 
 clean:
-	rm -f curve-shell test_curve_shell $(GEN_FILES)
+	rm -f curve-shell test_curve_shell test_audio test_notif $(GEN_FILES)
 
 .PHONY: all check install clean

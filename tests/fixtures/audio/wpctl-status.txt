@@ -1,0 +1,44 @@
+PipeWire 'pipewire-0' [1.4.7, lesserfield@curve, cookie:82766395]
+ └─ Clients:
+        32. WirePlumber                         [1.4.7, lesserfield@curve, pid:19065]
+        33. pipewire                            [1.4.7, lesserfield@curve, pid:19066]
+        46. WirePlumber [export]                [1.4.7, lesserfield@curve, pid:19065]
+        62. xdg-desktop-portal                  [1.4.7, lesserfield@curve, pid:25061]
+        63. xdg-desktop-portal-wlr              [1.4.7, lesserfield@curve, pid:25114]
+        64. Firefox                             [1.4.7, lesserfield@curve, pid:26898]
+        70. wpctl                               [1.4.7, lesserfield@curve, pid:2443]
+
+Audio
+ ├─ Devices:
+ │      48. HDA NVidia                          [alsa]
+ │      50. HD-Audio Generic                    [alsa]
+ │      51. NYK NEMESIS                         [alsa]
+ │      59. Elgato Wave:3                       [alsa]
+ │  
+ ├─ Sinks:
+ │  *   58. Elgato Wave 3 Analog Stereo         [vol: 0.40]
+ │  
+ ├─ Sources:
+ │  *   34. NYK NEMESIS Analog Stereo           [vol: 1.00]
+ │      49. Elgato Wave 3 Mono                  [vol: 1.00 MUTED]
+ │  
+ ├─ Filters:
+ │  
+ └─ Streams:
+        65. Firefox                                                     
+             66. output_FL       > Elgato Wave 3:playback_FL	[init]
+             67. output_FR       > Elgato Wave 3:playback_FR	[init]
+
+Video
+ ├─ Devices:
+ │  
+ ├─ Sinks:
+ │  
+ ├─ Sources:
+ │  
+ ├─ Filters:
+ │  
+ └─ Streams:
+
+Settings
+ └─ Default Configured Devices:

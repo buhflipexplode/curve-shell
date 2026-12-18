@@ -662,7 +662,8 @@ static void on_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
 		int rx = ctx->ptr_x - ctx->card_x;
 		int ry = ctx->ptr_y - ctx->card_y;
 		bool inside = (rx >= 0 && rx < ctx->card_w && ry >= 0 && ry < ctx->card_h);
-		if (pressed && !inside && !ctx->st->dragging_vol && !ctx->st->dragging_bright) {
+		if (pressed && !inside && !ctx->st->dragging_vol &&
+		    !ctx->st->dragging_bright && !ctx->st->dragging_mic) {
 			if (ctx->st->dock_expanded)
 				dock_collapse(ctx->st, false);
 			shell_notify_outside_dismiss(ctx->st);
@@ -1085,6 +1086,8 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 
 	if (opts->daemon_mode || opts->dock_only)
 		dock_create_wl(&ctx);
+	if (opts->daemon_mode)
+		shell_notif_start(st, false);
 
 	ctx.wm_sub_fd = ipc_wm_subscribe();
 
@@ -1133,10 +1136,11 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 		if (ctx.quit) break;
 		wl_display_flush(ctx.display);
 
-		struct pollfd fds[3];
+		struct pollfd fds[4];
 		nfds_t nfds = 1;
 		int listen_idx = -1;
 		int sub_idx = -1;
+		int notif_idx = -1;
 		fds[0].fd = wl_fd;
 		fds[0].events = POLLIN;
 		fds[0].revents = 0;
@@ -1150,6 +1154,14 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 		if (ctx.wm_sub_fd >= 0) {
 			sub_idx = (int)nfds;
 			fds[nfds].fd = ctx.wm_sub_fd;
+			fds[nfds].events = POLLIN;
+			fds[nfds].revents = 0;
+			nfds++;
+		}
+		int nfd = shell_notif_fd(st);
+		if (nfd >= 0) {
+			notif_idx = (int)nfds;
+			fds[nfds].fd = nfd;
 			fds[nfds].events = POLLIN;
 			fds[nfds].revents = 0;
 			nfds++;
@@ -1179,6 +1191,9 @@ int backend_wayland_run(shell_state_t *st, const ui_fonts_t *fonts,
 		}
 		if (sub_idx >= 0 && (fds[sub_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
 			drain_wm_sub_wl(&ctx);
+		}
+		if (notif_idx >= 0 && (fds[notif_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+			shell_notif_dispatch(st);
 		}
 		check_bg_updates_wl(&ctx);
 	}

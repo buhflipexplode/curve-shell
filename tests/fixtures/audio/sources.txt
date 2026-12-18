@@ -1,0 +1,272 @@
+Source #60
+	State: SUSPENDED
+	Name: alsa_input._sys_devices_pci0000_00_0000_00_01.2_0000_02_00.0_usb1_1-2_1-2_1.2_sound_card3.analog-stereo
+	Description: NYK NEMESIS Analog Stereo
+	Driver: PipeWire
+	Sample Specification: s24le 2ch 48000Hz
+	Channel Map: front-left,front-right
+	Owner Module: 4294967295
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+	        balance 0.00
+	Base Volume: 41350 /  63% / -12.00 dB
+	Monitor of Sink: n/a
+	Latency: 0 usec, configured 0 usec
+	Flags: HARDWARE HW_MUTE_CTRL HW_VOLUME_CTRL DECIBEL_VOLUME LATENCY 
+	Properties:
+		alsa.card = "3"
+		alsa.card_name = "NYK NEMESIS"
+		alsa.class = "generic"
+		alsa.components = "USB0bda:0567"
+		alsa.device = "0"
+		alsa.driver_name = "snd_usb_audio"
+		alsa.id = "USB Audio"
+		alsa.long_card_name = "FEC NYK NEMESIS at usb-0000:02:00.0-2, high speed"
+		alsa.mixer_name = "USB Mixer"
+		alsa.name = "USB Audio"
+		alsa.resolution_bits = "16"
+		alsa.subclass = "generic-mix"
+		alsa.subdevice = "0"
+		alsa.subdevice_name = "subdevice #0"
+		alsa.sync.id = "00000000:00000000:00000000:00000000"
+		api.alsa.card.longname = "FEC NYK NEMESIS at usb-0000:02:00.0-2, high speed"
+		api.alsa.card.name = "NYK NEMESIS"
+		api.alsa.path = "front:3"
+		api.alsa.pcm.card = "3"
+		api.alsa.pcm.stream = "capture"
+		audio.channels = "2"
+		audio.position = "FL,FR"
+		card.profile.device = "0"
+		device.api = "alsa"
+		device.class = "sound"
+		device.icon_name = "audio-card-analog"
+		device.id = "51"
+		device.profile.description = "Analog Stereo"
+		device.profile.name = "analog-stereo"
+		device.routes = "1"
+		factory.name = "api.alsa.pcm.source"
+		media.class = "Audio/Source"
+		device.description = "NYK NEMESIS"
+		node.name = "alsa_input._sys_devices_pci0000_00_0000_00_01.2_0000_02_00.0_usb1_1-2_1-2_1.2_sound_card3.analog-stereo"
+		node.nick = "NYK NEMESIS"
+		node.pause-on-idle = "false"
+		object.path = "alsa:acp:NEMESIS:0:capture"
+		port.group = "capture"
+		priority.driver = "2009"
+		priority.session = "2009"
+		factory.id = "19"
+		clock.quantum-limit = "8192"
+		client.id = "46"
+		node.driver = "true"
+		node.loop.name = "data-loop.0"
+		library.name = "audioconvert/libspa-audioconvert"
+		object.id = "34"
+		object.serial = "60"
+		api.acp.auto-port = "false"
+		api.acp.auto-profile = "false"
+		api.alsa.card = "3"
+		api.alsa.split-enable = "true"
+		api.alsa.use-acp = "true"
+		api.dbus.ReserveDevice1 = "Audio3"
+		api.dbus.ReserveDevice1.Priority = "-20"
+		device.bus = "usb"
+		device.bus_path = "/sys/devices/pci0000:00/0000:00:01.2/0000:02:00.0/usb1/1-2/1-2:1.2/sound/card3"
+		device.enum.api = "udev"
+		device.name = "alsa_card._sys_devices_pci0000_00_0000_00_01.2_0000_02_00.0_usb1_1-2_1-2_1.2_sound_card3"
+		device.nick = "NYK NEMESIS"
+		device.product.id = "0x0567"
+		device.product.name = "NYK NEMESIS"
+		device.serial = "FEC_NYK_NEMESIS_202001010001"
+		device.subsystem = "sound"
+		sysfs.path = "/devices/pci0000:00/0000:00:01.2/0000:02:00.0/usb1/1-2/1-2:1.2/sound/card3"
+		device.vendor.id = "0x0bda"
+		device.vendor.name = "FEC"
+		spa.object.id = "8"
+		device.string = "3"
+	Ports:
+		analog-input-mic: Microphone (type: Mic, priority: 8700, availability unknown)
+	Active Port: analog-input-mic
+	Formats:
+		pcm
+
+Source #392
+	State: SUSPENDED
+	Name: alsa_output._sys_devices_pci0000_00_0000_00_08.1_0000_09_00.3_usb3_3-3_3-3_1.0_sound_card2.analog-stereo.monitor
+	Description: Monitor of Elgato Wave 3 Analog Stereo
+	Driver: PipeWire
+	Sample Specification: s24le 2ch 48000Hz
+	Channel Map: front-left,front-right
+	Owner Module: 4294967295
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+	        balance 0.00
+	Base Volume: 65536 / 100% / 0.00 dB
+	Monitor of Sink: alsa_output._sys_devices_pci0000_00_0000_00_08.1_0000_09_00.3_usb3_3-3_3-3_1.0_sound_card2.analog-stereo
+	Latency: 0 usec, configured 0 usec
+	Flags: HARDWARE DECIBEL_VOLUME LATENCY 
+	Properties:
+		alsa.card = "2"
+		alsa.card_name = "Elgato Wave:3"
+		alsa.class = "generic"
+		alsa.components = "USB0fd9:0070"
+		alsa.device = "0"
+		alsa.driver_name = "snd_usb_audio"
+		alsa.id = "USB Audio"
+		alsa.long_card_name = "Elgato Systems Elgato Wave:3 at usb-0000:09:00.3-3, full speed"
+		alsa.mixer_name = "USB Mixer"
+		alsa.name = "USB Audio"
+		alsa.resolution_bits = "24"
+		alsa.subclass = "generic-mix"
+		alsa.subdevice = "0"
+		alsa.subdevice_name = "subdevice #0"
+		alsa.sync.id = "00000000:00000000:00000000:00000000"
+		api.alsa.card.longname = "Elgato Systems Elgato Wave:3 at usb-0000:09:00.3-3, full speed"
+		api.alsa.card.name = "Elgato Wave:3"
+		api.alsa.path = "front:2"
+		api.alsa.pcm.card = "2"
+		api.alsa.pcm.stream = "playback"
+		audio.channels = "2"
+		audio.position = "FL,FR"
+		card.profile.device = "3"
+		device.api = "alsa"
+		device.class = "monitor"
+		device.icon_name = "audio-card-analog"
+		device.id = "59"
+		device.profile.description = "Analog Stereo"
+		device.profile.name = "analog-stereo"
+		device.routes = "1"
+		factory.name = "api.alsa.pcm.sink"
+		media.class = "Audio/Sink"
+		device.description = "Elgato Wave:3"
+		node.name = "alsa_output._sys_devices_pci0000_00_0000_00_08.1_0000_09_00.3_usb3_3-3_3-3_1.0_sound_card2.analog-stereo"
+		node.nick = "Elgato Wave 3"
+		node.pause-on-idle = "false"
+		object.path = "alsa:acp:Wave3:3:playback"
+		port.group = "playback"
+		priority.driver = "1009"
+		priority.session = "1009"
+		factory.id = "19"
+		clock.quantum-limit = "8192"
+		client.id = "46"
+		node.driver = "true"
+		node.loop.name = "data-loop.0"
+		library.name = "audioconvert/libspa-audioconvert"
+		object.id = "58"
+		object.serial = "392"
+		api.acp.auto-port = "false"
+		api.acp.auto-profile = "false"
+		api.alsa.card = "2"
+		api.alsa.split-enable = "true"
+		api.alsa.use-acp = "true"
+		api.dbus.ReserveDevice1 = "Audio2"
+		api.dbus.ReserveDevice1.Priority = "-20"
+		device.bus = "usb"
+		device.bus_path = "/sys/devices/pci0000:00/0000:00:08.1/0000:09:00.3/usb3/3-3/3-3:1.0/sound/card2"
+		device.enum.api = "udev"
+		device.name = "alsa_card._sys_devices_pci0000_00_0000_00_08.1_0000_09_00.3_usb3_3-3_3-3_1.0_sound_card2"
+		device.nick = "Elgato Wave:3"
+		device.product.id = "0x0070"
+		device.product.name = "Elgato Wave:3"
+		device.serial = "Elgato_Systems_Elgato_Wave_3_BS42K1A02507"
+		device.subsystem = "sound"
+		sysfs.path = "/devices/pci0000:00/0000:00:08.1/0000:09:00.3/usb3/3-3/3-3:1.0/sound/card2"
+		device.vendor.id = "0x0fd9"
+		device.vendor.name = "Elgato Systems"
+		spa.object.id = "6"
+		device.string = "2"
+	Ports:
+		analog-output: Analog Output (type: Analog, priority: 9900, availability unknown)
+	Active Port: analog-output
+	Formats:
+		pcm
+
+Source #393
+	State: SUSPENDED
+	Name: alsa_input._sys_devices_pci0000_00_0000_00_08.1_0000_09_00.3_usb3_3-3_3-3_1.0_sound_card2.mono-fallback
+	Description: Elgato Wave 3 Mono
+	Driver: PipeWire
+	Sample Specification: s24le 1ch 48000Hz
+	Channel Map: mono
+	Owner Module: 4294967295
+	Mute: yes
+	Volume: mono: 65536 / 100% / 0.00 dB
+	        balance 0.00
+	Base Volume: 14119 /  22% / -40.00 dB
+	Monitor of Sink: n/a
+	Latency: 0 usec, configured 0 usec
+	Flags: HARDWARE HW_MUTE_CTRL HW_VOLUME_CTRL DECIBEL_VOLUME LATENCY 
+	Properties:
+		alsa.card = "2"
+		alsa.card_name = "Elgato Wave:3"
+		alsa.class = "generic"
+		alsa.components = "USB0fd9:0070"
+		alsa.device = "0"
+		alsa.driver_name = "snd_usb_audio"
+		alsa.id = "USB Audio"
+		alsa.long_card_name = "Elgato Systems Elgato Wave:3 at usb-0000:09:00.3-3, full speed"
+		alsa.mixer_name = "USB Mixer"
+		alsa.name = "USB Audio"
+		alsa.resolution_bits = "24"
+		alsa.subclass = "generic-mix"
+		alsa.subdevice = "0"
+		alsa.subdevice_name = "subdevice #0"
+		alsa.sync.id = "00000000:00000000:00000000:00000000"
+		api.alsa.card.longname = "Elgato Systems Elgato Wave:3 at usb-0000:09:00.3-3, full speed"
+		api.alsa.card.name = "Elgato Wave:3"
+		api.alsa.path = "hw:2"
+		api.alsa.pcm.card = "2"
+		api.alsa.pcm.stream = "capture"
+		audio.channels = "1"
+		audio.position = "MONO"
+		card.profile.device = "2"
+		device.api = "alsa"
+		device.class = "sound"
+		device.icon_name = "audio-card-analog"
+		device.id = "59"
+		device.profile.description = "Mono"
+		device.profile.name = "mono-fallback"
+		device.routes = "1"
+		factory.name = "api.alsa.pcm.source"
+		media.class = "Audio/Source"
+		device.description = "Elgato Wave:3"
+		node.name = "alsa_input._sys_devices_pci0000_00_0000_00_08.1_0000_09_00.3_usb3_3-3_3-3_1.0_sound_card2.mono-fallback"
+		node.nick = "Elgato Wave 3"
+		node.pause-on-idle = "false"
+		object.path = "alsa:acp:Wave3:2:capture"
+		port.group = "capture"
+		priority.driver = "2000"
+		priority.session = "2000"
+		factory.id = "19"
+		clock.quantum-limit = "8192"
+		client.id = "46"
+		node.driver = "true"
+		node.loop.name = "data-loop.0"
+		library.name = "audioconvert/libspa-audioconvert"
+		object.id = "49"
+		object.serial = "393"
+		api.acp.auto-port = "false"
+		api.acp.auto-profile = "false"
+		api.alsa.card = "2"
+		api.alsa.split-enable = "true"
+		api.alsa.use-acp = "true"
+		api.dbus.ReserveDevice1 = "Audio2"
+		api.dbus.ReserveDevice1.Priority = "-20"
+		device.bus = "usb"
+		device.bus_path = "/sys/devices/pci0000:00/0000:00:08.1/0000:09:00.3/usb3/3-3/3-3:1.0/sound/card2"
+		device.enum.api = "udev"
+		device.name = "alsa_card._sys_devices_pci0000_00_0000_00_08.1_0000_09_00.3_usb3_3-3_3-3_1.0_sound_card2"
+		device.nick = "Elgato Wave:3"
+		device.product.id = "0x0070"
+		device.product.name = "Elgato Wave:3"
+		device.serial = "Elgato_Systems_Elgato_Wave_3_BS42K1A02507"
+		device.subsystem = "sound"
+		sysfs.path = "/devices/pci0000:00/0000:00:08.1/0000:09:00.3/usb3/3-3/3-3:1.0/sound/card2"
+		device.vendor.id = "0x0fd9"
+		device.vendor.name = "Elgato Systems"
+		spa.object.id = "6"
+		device.string = "2"
+	Ports:
+		analog-input-mic: Microphone (type: Mic, priority: 8700, availability unknown)
+	Active Port: analog-input-mic
+	Formats:
+		pcm

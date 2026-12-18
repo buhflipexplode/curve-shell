@@ -1,0 +1,1 @@
+418	392	406	PipeWire	float32le 2ch 48000Hz

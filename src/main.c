@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: 0BSD */
+#include "audio.h"
 #include "backend.h"
 #include "desktop_apps.h"
 #include "ipc.h"
+#include "notif.h"
 #include "pebble.h"
 #include "theme.h"
 #include "ui_draw.h"
@@ -14,9 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
-#define CURVE_SHELL_VERSION "0.2.3"
+#define CURVE_SHELL_VERSION "0.2.4"
 
 static void usage(FILE *out)
 {
@@ -32,8 +35,12 @@ static void usage(FILE *out)
 		"  --calendar              Toggle or show Calendar popover\n"
 		"  --quick-settings        Toggle or show Quick Settings / Control Center\n"
 		"  --wallpaper             Toggle or show Wallpaper Picker popover\n"
+		"  --notifications         Toggle or show Notification Center popover\n"
 		"  --dock                  Run standalone bottom-right radial corner dock\n"
-		"  --toggle <view>         Toggle view (app-menu|window-menu|calendar|quick-settings|wallpaper)\n"
+		"  --toggle <view>         Toggle view (app-menu|window-menu|calendar|quick-settings|wallpaper|notifications)\n"
+		"  --anchor-x <px>         Horizontal anchor in logical pixels (for notifications popover)\n"
+		"  --notif-dnd-toggle      Toggle Do Not Disturb and update $XDG_RUNTIME_DIR/curve-notifications.state\n"
+		"  --notif-clear           Clear notification history and reset unread count\n"
 		"  --hide                  Dismiss any open popover in the running daemon\n"
 		"  --collapse-dock         Collapse the radial dock in the running daemon\n"
 		"  --expand-dock           Expand the radial dock in the running daemon\n"
@@ -243,6 +250,73 @@ static int run_render_proofs(const char *dir)
 	st.qs.bright_pct = 80;
 	st.qs.bright_hw = true;
 
+	/* Seed realistic audio state (Elgato Wave:3 + NYK NEMESIS + sleeping ALC1220) */
+	memset(&st.audio, 0, sizeof(st.audio));
+	st.audio.have_pactl = true;
+	st.audio.card_count = 3;
+	snprintf(st.audio.cards[0].name, sizeof(st.audio.cards[0].name), "alsa_card.wave3");
+	snprintf(st.audio.cards[0].desc, sizeof(st.audio.cards[0].desc), "Elgato Wave:3");
+	snprintf(st.audio.cards[0].active, sizeof(st.audio.cards[0].active), "output:analog-stereo+input:mono-fallback");
+	st.audio.cards[0].profile_count = 3;
+	snprintf(st.audio.cards[0].profiles[0].name, sizeof(st.audio.cards[0].profiles[0].name), "output:analog-stereo+input:mono-fallback");
+	snprintf(st.audio.cards[0].profiles[0].desc, sizeof(st.audio.cards[0].profiles[0].desc), "Analog Stereo Output + Mono Input");
+	st.audio.cards[0].profiles[0].sinks = 1; st.audio.cards[0].profiles[0].sources = 1; st.audio.cards[0].profiles[0].available = true;
+	snprintf(st.audio.cards[0].profiles[1].name, sizeof(st.audio.cards[0].profiles[1].name), "output:analog-stereo");
+	snprintf(st.audio.cards[0].profiles[1].desc, sizeof(st.audio.cards[0].profiles[1].desc), "Analog Stereo Output");
+	st.audio.cards[0].profiles[1].sinks = 1; st.audio.cards[0].profiles[1].available = true;
+	snprintf(st.audio.cards[0].profiles[2].name, sizeof(st.audio.cards[0].profiles[2].name), "pro-audio");
+	snprintf(st.audio.cards[0].profiles[2].desc, sizeof(st.audio.cards[0].profiles[2].desc), "Pro Audio");
+	st.audio.cards[0].profiles[2].sinks = 1; st.audio.cards[0].profiles[2].sources = 1; st.audio.cards[0].profiles[2].available = true;
+
+	snprintf(st.audio.cards[1].name, sizeof(st.audio.cards[1].name), "alsa_card.alc1220");
+	snprintf(st.audio.cards[1].desc, sizeof(st.audio.cards[1].desc), "HD-Audio Generic");
+	snprintf(st.audio.cards[1].active, sizeof(st.audio.cards[1].active), "off");
+	st.audio.cards[1].profile_count = 2;
+	snprintf(st.audio.cards[1].profiles[0].name, sizeof(st.audio.cards[1].profiles[0].name), "output:analog-stereo+input:analog-stereo");
+	snprintf(st.audio.cards[1].profiles[0].desc, sizeof(st.audio.cards[1].profiles[0].desc), "Analog Stereo Duplex");
+	st.audio.cards[1].profiles[0].sinks = 1; st.audio.cards[1].profiles[0].sources = 1; st.audio.cards[1].profiles[0].priority = 6565;
+	snprintf(st.audio.cards[1].profiles[1].name, sizeof(st.audio.cards[1].profiles[1].name), "pro-audio");
+	snprintf(st.audio.cards[1].profiles[1].desc, sizeof(st.audio.cards[1].profiles[1].desc), "Pro Audio");
+	st.audio.cards[1].profiles[1].sinks = 1; st.audio.cards[1].profiles[1].sources = 2; st.audio.cards[1].profiles[1].available = true;
+
+	snprintf(st.audio.cards[2].name, sizeof(st.audio.cards[2].name), "alsa_card.nyk");
+	snprintf(st.audio.cards[2].desc, sizeof(st.audio.cards[2].desc), "NYK NEMESIS");
+	snprintf(st.audio.cards[2].active, sizeof(st.audio.cards[2].active), "input:analog-stereo");
+	st.audio.cards[2].profile_count = 2;
+	snprintf(st.audio.cards[2].profiles[0].name, sizeof(st.audio.cards[2].profiles[0].name), "input:analog-stereo");
+	snprintf(st.audio.cards[2].profiles[0].desc, sizeof(st.audio.cards[2].profiles[0].desc), "Analog Stereo Input");
+	st.audio.cards[2].profiles[0].sources = 1; st.audio.cards[2].profiles[0].available = true;
+	snprintf(st.audio.cards[2].profiles[1].name, sizeof(st.audio.cards[2].profiles[1].name), "input:iec958-stereo");
+	snprintf(st.audio.cards[2].profiles[1].desc, sizeof(st.audio.cards[2].profiles[1].desc), "Digital Stereo (IEC958) Input");
+	st.audio.cards[2].profiles[1].sources = 1; st.audio.cards[2].profiles[1].available = true;
+
+	st.audio.sink_count = 1;
+	snprintf(st.audio.sinks[0].name, sizeof(st.audio.sinks[0].name), "alsa_output.wave3");
+	snprintf(st.audio.sinks[0].desc, sizeof(st.audio.sinks[0].desc), "Elgato Wave 3 Analog Stereo");
+	snprintf(st.audio.sinks[0].card_name, sizeof(st.audio.sinks[0].card_name), "alsa_card.wave3");
+	st.audio.sinks[0].card = 0; st.audio.sinks[0].vol_pct = 72; st.audio.sinks[0].is_default = true;
+
+	st.audio.source_count = 2;
+	snprintf(st.audio.sources[0].name, sizeof(st.audio.sources[0].name), "alsa_input.nyk");
+	snprintf(st.audio.sources[0].desc, sizeof(st.audio.sources[0].desc), "NYK NEMESIS Analog Stereo");
+	snprintf(st.audio.sources[0].card_name, sizeof(st.audio.sources[0].card_name), "alsa_card.nyk");
+	st.audio.sources[0].card = 2; st.audio.sources[0].vol_pct = 84; st.audio.sources[0].is_default = true;
+	snprintf(st.audio.sources[1].name, sizeof(st.audio.sources[1].name), "alsa_input.wave3");
+	snprintf(st.audio.sources[1].desc, sizeof(st.audio.sources[1].desc), "Elgato Wave 3 Mono");
+	snprintf(st.audio.sources[1].card_name, sizeof(st.audio.sources[1].card_name), "alsa_card.wave3");
+	st.audio.sources[1].card = 0; st.audio.sources[1].vol_pct = 100; st.audio.sources[1].muted = true;
+
+	/* Seed demo notifications */
+	int64_t now_ts = (int64_t)time(NULL);
+	notif_store_init(&st.notif);
+	notif_store_add(&st.notif, "Firefox", "Download Complete",
+	                "curve-linux-2026.12-x86_64.iso finished saving to ~/Downloads.", 1, "", 0, now_ts - 420);
+	notif_store_add(&st.notif, "WirePlumber", "Audio Profile Switched",
+	                "Elgato Wave:3 active on Analog Stereo Output + Mono Input.", 1, "", 0, now_ts - 90);
+	notif_store_add(&st.notif, "System", "Critical Thermal Alert",
+	                "NVMe sensor briefly exceeded threshold; cooling nominal.", 2, "", 0, now_ts - 10);
+	st.notif.unread = 0;
+
 	wallpaper_list_load(&st.wallpapers);
 	if (st.wallpapers.count == 0)
 		wallpaper_list_seed_demo(&st.wallpapers);
@@ -270,7 +344,51 @@ static int run_render_proofs(const char *dir)
 	ok &= render_single_card_png(&st, &fonts, VIEW_CALENDAR, path);
 
 	snprintf(path, sizeof(path), "%s/quick-settings.png", dir);
+	st.qs_expand = QS_EXPAND_NONE;
+	st.qs_scroll = 0;
 	ok &= render_single_card_png(&st, &fonts, VIEW_QUICK_SETTINGS, path);
+
+	snprintf(path, sizeof(path), "%s/quick-settings-expanded.png", dir);
+	st.qs_expand = QS_EXPAND_OUTPUT;
+	st.qs_scroll = 0;
+	ok &= render_single_card_png(&st, &fonts, VIEW_QUICK_SETTINGS, path);
+	st.qs_expand = QS_EXPAND_NONE;
+
+	/* No-mic Quick Settings proof */
+	{
+		int saved_sources = st.audio.source_count;
+		st.audio.source_count = 0;
+		snprintf(path, sizeof(path), "%s/quick-settings-nomic.png", dir);
+		ok &= render_single_card_png(&st, &fonts, VIEW_QUICK_SETTINGS, path);
+		st.audio.source_count = saved_sources;
+	}
+
+	snprintf(path, sizeof(path), "%s/notifications.png", dir);
+	ok &= render_single_card_png(&st, &fonts, VIEW_NOTIFICATIONS, path);
+
+	/* X11 Toast proof */
+	{
+		st.toast = st.notif.items[st.notif.count - 1];
+		st.toast_visible = true;
+		int tw = TOAST_W + 24, th = toast_height(&st) + 24;
+		uint32_t *tpix = calloc((size_t)tw * (size_t)th, sizeof(uint32_t));
+		ui_surface_t ts, tsub;
+		if (tpix && ui_surface_init(&ts, tpix, tw, th)) {
+			ui_clear(&ts, 0xFF232B35u);
+			uint32_t *sp = calloc((size_t)TOAST_W * (size_t)toast_height(&st), sizeof(uint32_t));
+			if (sp && ui_surface_init(&tsub, sp, TOAST_W, toast_height(&st))) {
+				toast_render(&st, &tsub, &fonts);
+				pixman_image_composite32(PIXMAN_OP_OVER, tsub.img, NULL, ts.img,
+				                         0, 0, 0, 0, 12, 12, TOAST_W, toast_height(&st));
+				ui_surface_fini(&tsub);
+			}
+			free(sp);
+			snprintf(path, sizeof(path), "%s/toast.png", dir);
+			ok &= ui_surface_write_png(&ts, path);
+			ui_surface_fini(&ts);
+		}
+		free(tpix);
+	}
 
 	snprintf(path, sizeof(path), "%s/wallpaper-picker.png", dir);
 	ok &= render_single_card_png(&st, &fonts, VIEW_WALLPAPER, path);
@@ -294,18 +412,22 @@ static int run_render_proofs(const char *dir)
 			ui_fill_rect(&s, 0, 0, W, 38, 0xFF181416u);
 			ui_fill_rect(&s, 0, 37, W, 1, 0xFF32282Bu);
 			ui_draw_glyph_centered(&s, fonts.icon, 24.0f, 19.0f, 0xFFEA8383u, PB_CURVE_LINUX);
-			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.3 Visual Proof (4-Color Semantic Icons + Post-Wake Seat Focus)");
+			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.4 Visual Proof (Mic + Audio Profiles + Notification Center)");
 
 			st.active_view = VIEW_APP_MENU;
+			view_card_rect(&st, W, H, NULL, NULL, NULL, NULL);
 			view_render_popover(&st, &s, &fonts, 12, 46);
 
-			st.active_view = VIEW_WALLPAPER;
+			st.active_view = VIEW_NOTIFICATIONS;
+			view_card_rect(&st, W, H, NULL, NULL, NULL, NULL);
 			view_render_popover(&st, &s, &fonts, 364, 46);
 
 			st.active_view = VIEW_CALENDAR;
-			view_render_popover(&st, &s, &fonts, 732, 46);
+			view_card_rect(&st, W, H, NULL, NULL, NULL, NULL);
+			view_render_popover(&st, &s, &fonts, 736, 46);
 
 			st.active_view = VIEW_QUICK_SETTINGS;
+			view_card_rect(&st, W, H, NULL, NULL, NULL, NULL);
 			view_render_popover(&st, &s, &fonts, 1032, 46);
 
 			/* Collapsed mini-hub dock indicator preview in bottom-right corner */
@@ -330,11 +452,13 @@ static int run_render_proofs(const char *dir)
 		free(pix);
 	}
 
-	/* Daylight Paper light theme proof */
+	/* Daylight Paper light theme proofs */
 	st.theme_override = true;
 	st.theme_override_light = true;
 	snprintf(path, sizeof(path), "%s/quick-settings-light.png", dir);
 	ok &= render_single_card_png(&st, &fonts, VIEW_QUICK_SETTINGS, path);
+	snprintf(path, sizeof(path), "%s/notifications-light.png", dir);
+	ok &= render_single_card_png(&st, &fonts, VIEW_NOTIFICATIONS, path);
 
 	shell_state_fini(&st);
 	ui_fonts_fini(&fonts);
@@ -354,29 +478,36 @@ int main(int argc, char **argv)
 	bool send_collapse_dock = false;
 	bool send_expand_dock = false;
 	bool send_quit = false;
+	bool notif_dnd_toggle = false;
+	bool notif_clear = false;
 	bool theme_override = false;
 	bool theme_light = false;
+	int anchor_x = -1;
 	const char *render_proof_dir = NULL;
 	const char *toggle_arg = NULL;
 	shell_view_t req_view = VIEW_NONE;
 
 	static const struct option long_opts[] = {
-		{ "daemon",         no_argument,       NULL, 1 },
-		{ "app-menu",       no_argument,       NULL, 2 },
-		{ "window-menu",    no_argument,       NULL, 3 },
-		{ "calendar",       no_argument,       NULL, 4 },
-		{ "quick-settings", no_argument,       NULL, 5 },
-		{ "dock",           no_argument,       NULL, 6 },
-		{ "toggle",         required_argument, NULL, 7 },
-		{ "hide",           no_argument,       NULL, 8 },
-		{ "quit",           no_argument,       NULL, 9 },
-		{ "theme",          required_argument, NULL, 10 },
-		{ "render-proof",   required_argument, NULL, 11 },
-		{ "wallpaper",      no_argument,       NULL, 12 },
-		{ "collapse-dock",  no_argument,       NULL, 13 },
-		{ "expand-dock",    no_argument,       NULL, 14 },
-		{ "version",        no_argument,       NULL, 'v' },
-		{ "help",           no_argument,       NULL, 'h' },
+		{ "daemon",           no_argument,       NULL, 1 },
+		{ "app-menu",         no_argument,       NULL, 2 },
+		{ "window-menu",      no_argument,       NULL, 3 },
+		{ "calendar",         no_argument,       NULL, 4 },
+		{ "quick-settings",   no_argument,       NULL, 5 },
+		{ "dock",             no_argument,       NULL, 6 },
+		{ "toggle",           required_argument, NULL, 7 },
+		{ "hide",             no_argument,       NULL, 8 },
+		{ "quit",             no_argument,       NULL, 9 },
+		{ "theme",            required_argument, NULL, 10 },
+		{ "render-proof",     required_argument, NULL, 11 },
+		{ "wallpaper",        no_argument,       NULL, 12 },
+		{ "collapse-dock",    no_argument,       NULL, 13 },
+		{ "expand-dock",      no_argument,       NULL, 14 },
+		{ "notifications",    no_argument,       NULL, 15 },
+		{ "anchor-x",         required_argument, NULL, 16 },
+		{ "notif-dnd-toggle", no_argument,       NULL, 17 },
+		{ "notif-clear",      no_argument,       NULL, 18 },
+		{ "version",          no_argument,       NULL, 'v' },
+		{ "help",             no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
 
@@ -407,6 +538,19 @@ int main(int argc, char **argv)
 		case 12: req_view = VIEW_WALLPAPER; break;
 		case 13: send_collapse_dock = true; break;
 		case 14: send_expand_dock = true; break;
+		case 15: req_view = VIEW_NOTIFICATIONS; break;
+		case 16: {
+			char *end = NULL;
+			long v = strtol(optarg, &end, 10);
+			if (!end || *end != '\0' || v < 0 || v > 100000) {
+				fprintf(stderr, "curve-shell: invalid --anchor-x '%s'\n", optarg);
+				return 1;
+			}
+			anchor_x = (int)v;
+			break;
+		}
+		case 17: notif_dnd_toggle = true; break;
+		case 18: notif_clear = true; break;
 		case 'v':
 			printf("curve-shell %s\n", CURVE_SHELL_VERSION);
 			return 0;
@@ -422,6 +566,14 @@ int main(int argc, char **argv)
 	if (render_proof_dir)
 		return run_render_proofs(render_proof_dir);
 
+	if (notif_dnd_toggle || notif_clear) {
+		notif_store_t ns;
+		bool ok = notif_apply(notif_clear ? NOTIF_OP_CLEAR : NOTIF_OP_DND_TOGGLE, 0, &ns);
+		char reply[128];
+		(void)ipc_shell_send("notif-reload", reply, sizeof(reply));
+		return ok ? 0 : 1;
+	}
+
 	if (send_hide || send_quit || send_collapse_dock || send_expand_dock) {
 		char reply[128];
 		const char *cmd = send_quit ? "quit"
@@ -434,9 +586,12 @@ int main(int argc, char **argv)
 
 	/* If invoked as a direct CLI trigger and daemon is running, toggle instantaneously via socket */
 	if (!daemon_mode && !dock_only && req_view != VIEW_NONE) {
-		char msg[64], reply[128];
-		snprintf(msg, sizeof(msg), "toggle %s",
-		         toggle_arg ? toggle_arg : shell_view_to_name(req_view));
+		char msg[96], reply[128];
+		const char *vn = toggle_arg ? toggle_arg : shell_view_to_name(req_view);
+		if (anchor_x >= 0)
+			snprintf(msg, sizeof(msg), "toggle %s %d", vn, anchor_x);
+		else
+			snprintf(msg, sizeof(msg), "toggle %s", vn);
 		if (ipc_shell_send(msg, reply, sizeof(reply)))
 			return 0;
 	}
@@ -467,6 +622,7 @@ int main(int argc, char **argv)
 
 	shell_state_t st;
 	shell_state_init(&st);
+	st.notif_anchor_x = anchor_x;
 	if (theme_override) {
 		st.theme_override = true;
 		st.theme_override_light = theme_light;

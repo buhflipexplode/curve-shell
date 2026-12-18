@@ -2,8 +2,11 @@
 #ifndef CURVE_SHELL_VIEWS_H
 #define CURVE_SHELL_VIEWS_H
 
+#include "audio.h"
 #include "desktop_apps.h"
 #include "ipc.h"
+#include "notif.h"
+#include "notif_dbus.h"
 #include "theme.h"
 #include "ui_draw.h"
 #include "wallpapers.h"
@@ -18,6 +21,7 @@ typedef enum shell_view {
 	VIEW_CALENDAR,
 	VIEW_QUICK_SETTINGS,
 	VIEW_WALLPAPER,
+	VIEW_NOTIFICATIONS,
 } shell_view_t;
 
 typedef struct dock_item {
@@ -75,6 +79,25 @@ typedef struct shell_state {
 	int hover_id;
 	bool dragging_vol;
 	bool dragging_bright;
+	bool dragging_mic;
+
+	/* Quick Settings: audio devices/profiles, expansion, scrolling, keyboard focus */
+	audio_state_t audio;
+	int qs_expand;       /* QS_EXPAND_NONE / QS_EXPAND_OUTPUT / QS_EXPAND_INPUT */
+	int qs_scroll;       /* px scrolled when content is taller than the output */
+	int view_h;          /* visible card height last computed by view_card_rect */
+	int qs_focus;        /* keyboard-focused QS item id, -1 none */
+
+	/* Notification Center + toast */
+	notif_store_t notif;
+	int notif_scroll;    /* index of first visible card */
+	int notif_anchor_x;  /* pill left edge from curvewm, -1 = default */
+	notifd_t notifd;
+	int notif_sel;       /* keyboard-selected card (display index, newest = 0) */
+	notif_item_t toast;  /* notification shown as a toast (X11 server mode) */
+	bool toast_visible;
+	uint64_t toast_until_ms; /* 0 = until clicked */
+	bool want_toast_redraw;
 
 	/* Monotonic timestamps (ms) for outside-click / top-bar toggle debounce */
 	uint64_t view_opened_ms;
@@ -96,8 +119,7 @@ typedef struct shell_state {
 	shell_view_t want_open_view;
 } shell_state_t;
 
-/* Pure calendar helpers (unit-tested) */
-int cal_days_in_month(int year, int month);
+/* Pure calendar helpers (unit-tested) */int cal_days_in_month(int year, int month);
 int cal_first_weekday_mon(int year, int month); /* 0=Mon .. 6=Sun */
 
 /* Monotonic clock helper in milliseconds */
@@ -121,7 +143,7 @@ bool shell_handle_global_shortcut(shell_state_t *st, uint32_t keysym,
 const curve_theme_t *shell_state_theme(const shell_state_t *st);
 
 /* Card geometry for active popover within an output of (out_w, out_h) */
-void view_card_rect(const shell_state_t *st, int out_w, int out_h,
+void view_card_rect(shell_state_t *st, int out_w, int out_h,
                     int *x, int *y, int *w, int *h);
 
 /* Discrete hovered widget identifier (-1 if over inert background) */
@@ -152,5 +174,51 @@ void dock_pointer_leave(shell_state_t *st);
 void dock_pointer_button(shell_state_t *st, int x, int y, int buf_w, int buf_h,
                          uint32_t button, bool pressed);
 void dock_pointer_scroll(shell_state_t *st, int delta_steps);
+
+/* ---- Quick Settings audio section (view_audio.c) ---- */
+#define QS_EXPAND_NONE   0
+#define QS_EXPAND_OUTPUT 1
+#define QS_EXPAND_INPUT  2
+
+/* Hover / focus ids owned by the audio section */
+#define QS_ID_OUT_SELECT  500
+#define QS_ID_IN_SELECT   510
+#define QS_ID_OUT_OPT     600 /* + option index */
+#define QS_ID_IN_OPT      700 /* + option index */
+
+int  qs_audio_height(const shell_state_t *st);
+void qs_audio_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f,
+                     int ox, int oy, int y0, int card_w);
+int  qs_audio_hit(const shell_state_t *st, int rx, int ry, int y0, int card_w);
+bool qs_audio_activate(shell_state_t *st, int id);
+/* Ordered focusable ids of the audio section; returns count */
+int  qs_audio_focus_ids(const shell_state_t *st, int *ids, int cap);
+/* Content-space y range of a focusable id (for scroll-into-view) */
+bool qs_audio_item_span(const shell_state_t *st, int id, int y0, int *y, int *h);
+
+/* ---- Notification Center + toast (view_notif.c) ---- */
+#define NOTIF_MENU_W  360
+#define TOAST_W       340
+
+void shell_notif_start(shell_state_t *st, bool own_name);
+int  shell_notif_fd(const shell_state_t *st);
+void shell_notif_dispatch(shell_state_t *st);
+void shell_notif_reload(shell_state_t *st);
+void shell_notif_on_open(shell_state_t *st);
+/* Hide an expired toast; returns true when the toast state changed. */
+bool shell_notif_tick(shell_state_t *st);
+void shell_notif_stop(shell_state_t *st);
+
+int  notif_card_height(const shell_state_t *st, int out_h);
+void notif_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f,
+                  int ox, int oy, int card_h);
+int  notif_hover_id(const shell_state_t *st, int rx, int ry, int card_h);
+void notif_click(shell_state_t *st, int rx, int ry, uint32_t button, int card_h);
+void notif_scroll(shell_state_t *st, int delta_steps);
+void notif_key(shell_state_t *st, uint32_t keysym);
+
+int  toast_height(const shell_state_t *st);
+void toast_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *f);
+void toast_click(shell_state_t *st);
 
 #endif /* CURVE_SHELL_VIEWS_H */

@@ -21,7 +21,14 @@ Components
   * Quick Settings / Control Center (300px, user session power pill via
     curve-logout, 2x3 toggle tiles for Wi-Fi, Bluetooth, Firewall, Quiet/DND,
     Auto-Tile, and unified Theme via curve-theme toggle, Wallpaper Picker card,
-    plus Volume and monitor Brightness sliders via curve-hotkey)
+    interactive Speaker Volume, auto-shown Microphone Volume, and monitor
+    Brightness sliders, plus expandable Speaker and Microphone device and
+    card-profile switchers via pactl/wpctl)
+  * Notification Center (360px, anchored under the Notification Pill, bounded
+    50-item notification history via D-Bus BecomeMonitor on Wayland alongside
+    mako or direct org.freedesktop.Notifications server + Matte-Dark toasts on
+    X11, atomic $XDG_RUNTIME_DIR/curve-notifications.state unread/DND sync,
+    per-item dismiss, DND toggle, and Clear All)
   * Wallpaper Picker (356px, recursive scan of ~/Pictures/Wallpaper,
     ~/Pictures/Wallpapers, and /usr/share/backgrounds/curve, JPEG/PNG/BMP/TGA
     thumbnails via stb_image and libpng, live search filter, 2px #EA8383 active

@@ -122,6 +122,9 @@ shell_view_t shell_parse_view_name(const char *name)
 	if (strcmp(name, "wallpaper") == 0 || strcmp(name, "wallpapers") == 0 ||
 	    strcmp(name, "wallpaper-menu") == 0)
 		return VIEW_WALLPAPER;
+	if (strcmp(name, "notifications") == 0 || strcmp(name, "notification-center") == 0 ||
+	    strcmp(name, "notif") == 0)
+		return VIEW_NOTIFICATIONS;
 	return VIEW_NONE;
 }
 
@@ -133,6 +136,7 @@ const char *shell_view_to_name(shell_view_t v)
 	case VIEW_CALENDAR:       return "calendar";
 	case VIEW_QUICK_SETTINGS: return "quick-settings";
 	case VIEW_WALLPAPER:      return "wallpaper";
+	case VIEW_NOTIFICATIONS:  return "notifications";
 	default:                  return "none";
 	}
 }
@@ -446,6 +450,21 @@ void shell_handle_ipc_command(shell_state_t *st, const char *raw_cmd,
 		snprintf(reply, cap, "OK\n");
 		return;
 	}
+	if (strcmp(cmd, "notif-reload") == 0) {
+		/* history/DND changed on disk (CLI --notif-* or another process) */
+		shell_notif_reload(st);
+		if (st->active_view == VIEW_NOTIFICATIONS || st->active_view == VIEW_QUICK_SETTINGS)
+			st->want_redraw = true;
+		snprintf(reply, cap, "OK\n");
+		return;
+	}
+	if (strcmp(cmd, "notif-status") == 0) {
+		shell_notif_reload(st);
+		snprintf(reply, cap, "OK unread=%d dnd=%d total=%d capture=%s\n",
+		         st->notif.unread, st->notif.dnd ? 1 : 0, st->notif.count,
+		         notifd_mode_name(st->notifd.mode));
+		return;
+	}
 
 	const char *target = cmd;
 	bool is_toggle = true;
@@ -457,11 +476,30 @@ void shell_handle_ipc_command(shell_state_t *st, const char *raw_cmd,
 		is_toggle = false;
 	}
 
+	/* Optional anchor after the view name: "toggle notifications 412" */
+	char vname[64];
+	int anchor_x = -1;
+	{
+		size_t vl = strcspn(target, " ");
+		if (vl >= sizeof(vname)) vl = sizeof(vname) - 1;
+		memcpy(vname, target, vl);
+		vname[vl] = '\0';
+		if (target[vl] == ' ') {
+			char *end = NULL;
+			long ax = strtol(target + vl + 1, &end, 10);
+			if (end && end != target + vl + 1 && ax >= 0 && ax < 100000)
+				anchor_x = (int)ax;
+		}
+		target = vname;
+	}
+
 	shell_view_t v = shell_parse_view_name(target);
 	if (v == VIEW_NONE) {
 		snprintf(reply, cap, "ERR unknown command\n");
 		return;
 	}
+	if (v == VIEW_NOTIFICATIONS)
+		st->notif_anchor_x = anchor_x;
 
 	if (is_toggle && st->active_view == v) {
 		st->want_dismiss = true;
@@ -516,25 +554,60 @@ void shell_state_init(shell_state_t *st)
 	st->hover_x = -1;
 	st->hover_y = -1;
 	st->hover_id = -1;
+	st->qs_focus = -1;
+	st->notif_anchor_x = -1;
+	notif_store_init(&st->notif);
 	cal_set_today(st);
 	desktop_apps_load(&st->apps);
 	refilter_apps(st);
 	ipc_wm_get_status(&st->wm);
 	ipc_quick_state_refresh(&st->qs, &st->wm);
+	shell_notif_reload(st);
+	snprintf(st->qs.dnd_sub, sizeof(st->qs.dnd_sub), "%s",
+	         st->qs.dnd_on ? "Silenced" : "Alerts on");
 	ipc_get_current_wallpaper(&st->wm, st->active_wallpaper, sizeof(st->active_wallpaper));
 }
 
 void shell_state_fini(shell_state_t *st)
 {
 	if (!st) return;
+	shell_notif_stop(st);
 	wallpaper_list_free(&st->wallpapers);
+}
+
+static void sync_qs_audio_and_dnd(shell_state_t *st)
+{
+	audio_refresh(&st->audio);
+	int def_out = audio_default_index(&st->audio, AUDIO_OUTPUT);
+	if (def_out >= 0) {
+		int v = st->audio.sinks[def_out].vol_pct;
+		if (v < 0) v = 0;
+		if (v > 100) v = 100;
+		st->qs.vol_pct = v;
+		st->qs.vol_muted = st->audio.sinks[def_out].muted;
+	}
+	/* Read persisted DND state if present, else fall back to makoctl */
+	notif_paths_t np;
+	notif_paths_get(&np);
+	if (access(np.state, R_OK) == 0) {
+		shell_notif_reload(st);
+		st->qs.dnd_on = st->notif.dnd;
+	} else {
+		st->notif.dnd = st->qs.dnd_on;
+	}
+	snprintf(st->qs.dnd_sub, sizeof(st->qs.dnd_sub), "%s",
+	         st->qs.dnd_on ? "Silenced" : "Alerts on");
 }
 
 void shell_state_refresh(shell_state_t *st)
 {
 	ipc_wm_get_status(&st->wm);
-	if (st->active_view == VIEW_QUICK_SETTINGS)
+	if (st->active_view == VIEW_QUICK_SETTINGS) {
 		ipc_quick_state_refresh(&st->qs, &st->wm);
+		sync_qs_audio_and_dnd(st);
+	} else if (st->active_view == VIEW_NOTIFICATIONS) {
+		shell_notif_reload(st);
+	}
 	ipc_get_current_wallpaper(&st->wm, st->active_wallpaper, sizeof(st->active_wallpaper));
 }
 
@@ -548,6 +621,7 @@ void shell_state_open_view(shell_state_t *st, shell_view_t view)
 	st->hover_id = -1;
 	st->dragging_vol = false;
 	st->dragging_bright = false;
+	st->dragging_mic = false;
 	st->view_opened_ms = shell_now_ms();
 
 	ipc_wm_get_status(&st->wm);
@@ -574,7 +648,13 @@ void shell_state_open_view(shell_state_t *st, shell_view_t view)
 	} else if (view == VIEW_CALENDAR) {
 		cal_set_today(st);
 	} else if (view == VIEW_QUICK_SETTINGS) {
+		st->qs_expand = QS_EXPAND_NONE;
+		st->qs_scroll = 0;
+		st->qs_focus = -1;
 		ipc_quick_state_refresh(&st->qs, &st->wm);
+		sync_qs_audio_and_dnd(st);
+	} else if (view == VIEW_NOTIFICATIONS) {
+		shell_notif_on_open(st);
 	} else if (view == VIEW_WALLPAPER) {
 		st->wall_search[0] = '\0';
 		st->wall_scroll = 0;
@@ -613,11 +693,38 @@ const curve_theme_t *shell_state_theme(const shell_state_t *st)
 #define WALL_MENU_W    356
 #define WALL_MENU_H    404
 
-void view_card_rect(const shell_state_t *st, int out_w, int out_h,
+/* Quick Settings slider & wallpaper card constants relative to content origin */
+#define SLIDER_X       42
+#define SLIDER_W      208
+#define QS_WALL_Y     248
+#define QS_WALL_H      36
+#define VOL_ROW_Y     300
+#define MIC_ROW_Y     350
+
+static int qs_bright_row_y(const shell_state_t *st)
+{
+	return audio_has_mic(&st->audio) ? 400 : 350;
+}
+
+static int qs_audio_y(const shell_state_t *st)
+{
+	return qs_bright_row_y(st) + 52;
+}
+
+static int qs_content_height(const shell_state_t *st)
+{
+	int base = qs_bright_row_y(st) + 52;
+	int ah = qs_audio_height(st);
+	return ah > 0 ? base + ah + 10 : base;
+}
+
+void view_card_rect(shell_state_t *st, int out_w, int out_h,
                     int *x, int *y, int *w, int *h)
 {
 	int bar_h = st->wm.bar_height > 0 ? st->wm.bar_height : 38;
 	int top_y = bar_h + 8;
+	int max_h = out_h > 0 ? out_h - top_y - 8 : 100000;
+	if (max_h < 180) max_h = 180;
 	int cw = 300, ch = 300, cx = 10;
 
 	switch (st->active_view) {
@@ -636,15 +743,26 @@ void view_card_rect(const shell_state_t *st, int out_w, int out_h,
 		ch = CAL_MENU_H;
 		cx = (out_w - cw) / 2;
 		break;
-	case VIEW_QUICK_SETTINGS:
+	case VIEW_QUICK_SETTINGS: {
+		int content_h = qs_content_height(st);
 		cw = QS_MENU_W;
-		ch = QS_MENU_H;
+		ch = content_h > max_h ? max_h : content_h;
 		cx = out_w - cw - 10;
+		int max_scroll = content_h - ch;
+		if (max_scroll < 0) max_scroll = 0;
+		if (st->qs_scroll > max_scroll) st->qs_scroll = max_scroll;
+		if (st->qs_scroll < 0) st->qs_scroll = 0;
 		break;
+	}
 	case VIEW_WALLPAPER:
 		cw = WALL_MENU_W;
 		ch = WALL_MENU_H;
 		cx = (out_w - cw) / 2;
+		break;
+	case VIEW_NOTIFICATIONS:
+		cw = NOTIF_MENU_W;
+		ch = notif_card_height(st, out_h);
+		cx = st->notif_anchor_x >= 0 ? st->notif_anchor_x : 216;
 		break;
 	default:
 		cw = 0;
@@ -655,9 +773,11 @@ void view_card_rect(const shell_state_t *st, int out_w, int out_h,
 
 	if (cx < 8) cx = 8;
 	if (out_w > 0 && cx + cw > out_w - 8) cx = out_w - cw - 8;
+	if (cx < 8) cx = 8;
 	if (out_h > 0 && top_y + ch > out_h - 8) top_y = out_h - ch - 8;
 	if (top_y < 4) top_y = 4;
 
+	st->view_h = ch;
 	if (x) *x = cx;
 	if (y) *y = top_y;
 	if (w) *w = cw;
@@ -668,14 +788,6 @@ static bool pt_in(int px, int py, int x, int y, int w, int h)
 {
 	return px >= x && px < x + w && py >= y && py < y + h;
 }
-
-/* Quick Settings slider & wallpaper card constants relative to card origin */
-#define SLIDER_X       42
-#define SLIDER_W      208
-#define QS_WALL_Y     248
-#define QS_WALL_H      36
-#define VOL_ROW_Y     300
-#define BRIGHT_ROW_Y  350
 
 static int win_row_y(int idx)
 {
@@ -733,28 +845,33 @@ int view_compute_hover_id(const shell_state_t *st, int rx, int ry)
 		return -1;
 	}
 	case VIEW_QUICK_SETTINGS: {
+		int cy = ry + st->qs_scroll;
 		int ux = 12, uy = 12, uw = QS_MENU_W - 24;
 		for (int i = 0; i < 5; i++) {
 			int bx = ux + uw - 8 - (5 - i) * 29 + 2;
 			int by = uy + 8;
-			if (pt_in(rx, ry, bx, by, 26, 26))
+			if (pt_in(rx, cy, bx, by, 26, 26))
 				return 300 + i;
 		}
 		int gx = 12, gy = 66, tw = 134, th = 52, gap = 8;
 		for (int i = 0; i < 6; i++) {
 			int tx = gx + (i % 2) * (tw + gap);
 			int ty = gy + (i / 2) * (th + gap);
-			if (pt_in(rx, ry, tx, ty, tw, th))
+			if (pt_in(rx, cy, tx, ty, tw, th))
 				return 100 + i;
 		}
-		if (pt_in(rx, ry, 12, QS_WALL_Y, QS_MENU_W - 24, QS_WALL_H))
+		if (pt_in(rx, cy, 12, QS_WALL_Y, QS_MENU_W - 24, QS_WALL_H))
 			return 250;
-		if (pt_in(rx, ry, 12, VOL_ROW_Y + 18, 24, 24))
+		if (pt_in(rx, cy, 12, VOL_ROW_Y + 18, 24, 24))
 			return 401;
-		if (pt_in(rx, ry, 12, BRIGHT_ROW_Y + 18, 24, 24))
+		if (audio_has_mic(&st->audio) && pt_in(rx, cy, 12, MIC_ROW_Y + 18, 24, 24))
+			return 403;
+		if (pt_in(rx, cy, 12, qs_bright_row_y(st) + 18, 24, 24))
 			return 402;
-		return -1;
+		return qs_audio_hit(st, rx, cy, qs_audio_y(st), QS_MENU_W);
 	}
+	case VIEW_NOTIFICATIONS:
+		return notif_hover_id(st, rx, ry, st->view_h);
 	case VIEW_WALLPAPER: {
 		/* Refresh button in search header */
 		if (pt_in(rx, ry, WALL_MENU_W - 12 - 34, 12, 34, 34))
@@ -1248,8 +1365,12 @@ static void draw_slider_row(const shell_state_t *st, ui_surface_t *s, const ui_f
 	(void)icon_accent;
 	int ix = ox + 12, iy = ry + 18;
 	bool ihov = (st->hover_id == icon_hover_id);
+	bool ifoc = (st->qs_focus == icon_hover_id);
 	ui_fill_circle(s, (float)(ix + 12), (float)(iy + 12), 12.0f,
 	               ihov ? t->bg_surface_hover : t->bg_surface);
+	if (ifoc) {
+		ui_stroke_circle(s, (float)(ix + 12), (float)(iy + 12), 12.0f, 1.5f, t->accent_border);
+	}
 	ui_draw_glyph_centered(s, f->icon, (float)(ix + 12), (float)(iy + 12),
 	                       muted ? t->text_muted : t->text_primary, icon_cp);
 
@@ -1260,15 +1381,16 @@ static void draw_slider_row(const shell_state_t *st, ui_surface_t *s, const ui_f
 	int th = 6;
 	ui_fill_round_rect(s, (float)tx, (float)ty, (float)tw, (float)th, 3.0f, t->bg_surface);
 
-	int fill_w = (tw * pct) / 100;
-	if (fill_w < 6 && pct > 0) fill_w = 6;
+	int draw_pct = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+	int fill_w = (tw * draw_pct) / 100;
+	if (fill_w < 6 && draw_pct > 0) fill_w = 6;
 	if (fill_w > 0) {
 		ui_fill_round_rect(s, (float)tx, (float)ty, (float)fill_w, (float)th, 3.0f,
 		                   muted ? t->text_muted : t->accent);
 	}
 
 	/* Knob */
-	float kx = (float)tx + (float)tw * ((float)pct / 100.0f);
+	float kx = (float)tx + (float)tw * ((float)draw_pct / 100.0f);
 	float ky = (float)ty + 3.0f;
 	ui_fill_circle(s, kx, ky, 7.0f, muted ? t->text_muted : t->accent);
 	ui_fill_circle(s, kx, ky, 3.0f, t->on_accent);
@@ -1281,12 +1403,10 @@ static const char *basename_only(const char *path)
 	return (slash && slash[1]) ? slash + 1 : path;
 }
 
-static void render_quick_settings(const shell_state_t *st, ui_surface_t *s,
-                                  const ui_fonts_t *f, int ox, int oy)
+static void render_quick_settings_body(const shell_state_t *st, ui_surface_t *s,
+                                       const ui_fonts_t *f, int ox, int oy)
 {
 	const curve_theme_t *t = shell_state_theme(st);
-	ui_fill_round_rect(s, (float)ox, (float)oy, QS_MENU_W, QS_MENU_H, 12.0f, t->bg_popover);
-	ui_stroke_round_rect(s, (float)ox, (float)oy, QS_MENU_W, QS_MENU_H, 12.0f, 1.0f, t->border);
 
 	/* Top User Session Pill (full pill radius) */
 	int ux = ox + 12, uy = oy + 12, uw = QS_MENU_W - 24, uh = 42;
@@ -1398,18 +1518,97 @@ static void render_quick_settings(const shell_state_t *st, ui_surface_t *s,
 	/* Divider above sliders */
 	ui_fill_rect(s, ox + 12, oy + 292, QS_MENU_W - 24, 1, t->border);
 
-	/* Volume slider */
+	/* Speaker Volume slider */
 	uint32_t vol_ic = st->qs.vol_muted ? PB_VOLUME_MUTE :
 	                  (st->qs.vol_pct >= 66 ? PB_VOLUME_HIGH :
 	                   (st->qs.vol_pct >= 30 ? PB_VOLUME_MED : PB_VOLUME_LOW));
 	draw_slider_row(st, s, f, ox, oy, VOL_ROW_Y, vol_ic, !st->qs.vol_muted,
 	                401, "Volume", st->qs.vol_pct, st->qs.vol_muted);
 
+	/* Microphone Volume slider (auto-shown whenever >= 1 real input source exists) */
+	if (audio_has_mic(&st->audio)) {
+		int def_in = audio_default_index(&st->audio, AUDIO_INPUT);
+		int mic_pct = def_in >= 0 ? st->audio.sources[def_in].vol_pct : 0;
+		bool mic_muted = def_in >= 0 ? st->audio.sources[def_in].muted : false;
+		uint32_t mic_ic = mic_muted ? PB_MIC_MUTE : PB_MIC;
+		draw_slider_row(st, s, f, ox, oy, MIC_ROW_Y, mic_ic, !mic_muted,
+		                403, "Microphone", mic_pct, mic_muted);
+	}
+
 	/* Monitor Brightness slider — ALWAYS labeled "Brightness", NEVER scrim! */
 	uint32_t br_ic = st->qs.bright_pct >= 66 ? PB_BRIGHTNESS_HIGH :
 	                 (st->qs.bright_pct >= 35 ? PB_BRIGHTNESS_MED : PB_BRIGHTNESS_LOW);
-	draw_slider_row(st, s, f, ox, oy, BRIGHT_ROW_Y, br_ic, true,
+	draw_slider_row(st, s, f, ox, oy, qs_bright_row_y(st), br_ic, true,
 	                402, "Brightness", st->qs.bright_pct, false);
+
+	/* Speaker & Microphone device / profile switcher */
+	qs_audio_render(st, s, f, ox, oy, qs_audio_y(st), QS_MENU_W);
+}
+
+static bool qs_in_rounded_interior(int x, int y, int w, int h)
+{
+	const float r = 11.2f;
+	if (x < 1 || x >= w - 1 || y < 1 || y >= h - 1) return false;
+	if (y >= 12 && y < h - 12) return true;
+	float dx = 0.0f, dy = 0.0f;
+	if (x < 12) dx = 11.5f - (float)x;
+	else if (x >= w - 12) dx = (float)x - ((float)w - 12.5f);
+	if (y < 12) dy = 11.5f - (float)y;
+	else if (y >= h - 12) dy = (float)y - ((float)h - 12.5f);
+	return (dx * dx + dy * dy) <= (r * r);
+}
+
+static void render_quick_settings(const shell_state_t *st, ui_surface_t *s,
+                                  const ui_fonts_t *f, int ox, int oy)
+{
+	const curve_theme_t *t = shell_state_theme(st);
+	int content_h = qs_content_height(st);
+	int card_h = (st->view_h > 0 && st->view_h < content_h) ? st->view_h : content_h;
+
+	ui_fill_round_rect(s, (float)ox, (float)oy, QS_MENU_W, (float)card_h, 12.0f, t->bg_popover);
+
+	if (content_h <= card_h && st->qs_scroll == 0) {
+		render_quick_settings_body(st, s, f, ox, oy);
+	} else {
+		uint32_t *buf = calloc((size_t)QS_MENU_W * (size_t)content_h, sizeof(uint32_t));
+		ui_surface_t tmp;
+		if (buf && ui_surface_init(&tmp, buf, QS_MENU_W, content_h)) {
+			ui_clear(&tmp, t->bg_popover);
+			render_quick_settings_body(st, &tmp, f, 0, 0);
+			int scroll = st->qs_scroll;
+			if (scroll < 0) scroll = 0;
+			if (scroll > content_h - card_h) scroll = content_h - card_h;
+			for (int y = 0; y < card_h; y++) {
+				int sy = y + scroll;
+				int dy = oy + y;
+				if (sy < 0 || sy >= content_h || dy < 0 || dy >= s->height) continue;
+				const uint32_t *srow = buf + (size_t)sy * (size_t)QS_MENU_W;
+				uint32_t *drow = s->pixels + (size_t)dy * (size_t)s->width;
+				for (int x = 0; x < QS_MENU_W; x++) {
+					int dx = ox + x;
+					if (dx < 0 || dx >= s->width) continue;
+					if (qs_in_rounded_interior(x, y, QS_MENU_W, card_h))
+						drow[dx] = srow[x];
+				}
+			}
+			ui_surface_fini(&tmp);
+		}
+		free(buf);
+
+		/* Crisp vertical scrollbar indicator */
+		if (content_h > card_h) {
+			int track_y = oy + 14;
+			int track_h = card_h - 28;
+			int thumb_h = (track_h * card_h) / content_h;
+			if (thumb_h < 20) thumb_h = 20;
+			int max_s = content_h - card_h;
+			int thumb_y = track_y + ((track_h - thumb_h) * st->qs_scroll) / (max_s > 0 ? max_s : 1);
+			ui_fill_round_rect(s, (float)(ox + QS_MENU_W - 6), (float)thumb_y,
+			                   3.0f, (float)thumb_h, 1.5f, t->text_muted);
+		}
+	}
+
+	ui_stroke_round_rect(s, (float)ox, (float)oy, QS_MENU_W, (float)card_h, 12.0f, 1.0f, t->border);
 }
 
 static int slider_pct_from_x(int rx, int min_pct)
@@ -1426,8 +1625,11 @@ static void click_quick_settings(shell_state_t *st, int rx, int ry, uint32_t but
 	if (!pressed) {
 		st->dragging_vol = false;
 		st->dragging_bright = false;
+		st->dragging_mic = false;
 		return;
 	}
+
+	int cy = ry + st->qs_scroll;
 
 	/* Top power buttons */
 	if (button == BTN_CODE_LEFT) {
@@ -1435,7 +1637,7 @@ static void click_quick_settings(shell_state_t *st, int rx, int ry, uint32_t but
 		for (int i = 0; i < 5; i++) {
 			int bx = ux + uw - 8 - (5 - i) * 29 + 2;
 			int by = uy + 8;
-			if (pt_in(rx, ry, bx, by, 26, 26)) {
+			if (pt_in(rx, cy, bx, by, 26, 26)) {
 				ipc_run_logout(POWER_BTNS[i].action);
 				st->want_dismiss = true;
 				return;
@@ -1448,7 +1650,7 @@ static void click_quick_settings(shell_state_t *st, int rx, int ry, uint32_t but
 	for (int i = 0; i < 6; i++) {
 		int tx = gx + (i % 2) * (tw + gap);
 		int ty = gy + (i / 2) * (th + gap);
-		if (pt_in(rx, ry, tx, ty, tw, th)) {
+		if (pt_in(rx, cy, tx, ty, tw, th)) {
 			if (i == 0) { /* Wi-Fi */
 				if (button == BTN_CODE_RIGHT) {
 					ipc_spawn_terminal_tool("netui");
@@ -1473,8 +1675,15 @@ static void click_quick_settings(shell_state_t *st, int rx, int ry, uint32_t but
 					ipc_toggle_firewall(&st->qs);
 					st->want_redraw = true;
 				}
-			} else if (i == 3) { /* Quiet/DND */
-				ipc_toggle_dnd(&st->qs);
+			} else if (i == 3) { /* Quiet/DND (synced with Notification Center & bar pill) */
+				notif_apply(NOTIF_OP_DND_TOGGLE, 0, &st->notif);
+				st->qs.dnd_on = st->notif.dnd;
+				snprintf(st->qs.dnd_sub, sizeof(st->qs.dnd_sub), "%s",
+				         st->qs.dnd_on ? "Silenced" : "Alerts on");
+				if (st->toast_visible && st->notif.dnd) {
+					st->toast_visible = false;
+					st->want_toast_redraw = true;
+				}
 				st->want_redraw = true;
 			} else if (i == 4) { /* Auto-Tile */
 				ipc_wm_send_cmd("layout cycle", NULL, 0);
@@ -1500,29 +1709,54 @@ static void click_quick_settings(shell_state_t *st, int rx, int ry, uint32_t but
 	if (button != BTN_CODE_LEFT) return;
 
 	/* Wallpaper Picker card */
-	if (pt_in(rx, ry, 12, QS_WALL_Y, QS_MENU_W - 24, QS_WALL_H)) {
+	if (pt_in(rx, cy, 12, QS_WALL_Y, QS_MENU_W - 24, QS_WALL_H)) {
 		st->want_open_view = VIEW_WALLPAPER;
 		return;
 	}
 
-	/* Volume mute icon */
-	if (pt_in(rx, ry, 10, VOL_ROW_Y + 14, 28, 30)) {
+	/* Speaker Volume mute icon */
+	if (pt_in(rx, cy, 10, VOL_ROW_Y + 14, 28, 30)) {
 		ipc_toggle_mute(&st->qs);
 		st->want_redraw = true;
 		return;
 	}
-	/* Volume slider track */
-	if (pt_in(rx, ry, SLIDER_X - 6, VOL_ROW_Y + 14, SLIDER_W + 46, 30)) {
+	/* Speaker Volume slider track */
+	if (pt_in(rx, cy, SLIDER_X - 6, VOL_ROW_Y + 14, SLIDER_W + 46, 30)) {
 		st->dragging_vol = true;
 		ipc_set_volume(&st->qs, slider_pct_from_x(rx, 0));
 		st->want_redraw = true;
 		return;
 	}
+
+	/* Microphone mute icon & slider (only when >= 1 real mic exists) */
+	if (audio_has_mic(&st->audio)) {
+		if (pt_in(rx, cy, 10, MIC_ROW_Y + 14, 28, 30)) {
+			audio_toggle_source_mute(&st->audio);
+			st->want_redraw = true;
+			return;
+		}
+		if (pt_in(rx, cy, SLIDER_X - 6, MIC_ROW_Y + 14, SLIDER_W + 46, 30)) {
+			st->dragging_mic = true;
+			audio_set_source_volume(&st->audio, slider_pct_from_x(rx, 0));
+			st->want_redraw = true;
+			return;
+		}
+	}
+
 	/* Monitor Brightness slider track */
-	if (pt_in(rx, ry, SLIDER_X - 6, BRIGHT_ROW_Y + 14, SLIDER_W + 46, 30)) {
+	int by = qs_bright_row_y(st);
+	if (pt_in(rx, cy, SLIDER_X - 6, by + 14, SLIDER_W + 46, 30)) {
 		st->dragging_bright = true;
 		ipc_set_brightness(&st->qs, &st->wm, slider_pct_from_x(rx, 5));
 		st->want_redraw = true;
+		return;
+	}
+
+	/* Speaker / Microphone device & profile switcher */
+	int aid = qs_audio_hit(st, rx, cy, qs_audio_y(st), QS_MENU_W);
+	if (aid >= 0) {
+		st->qs_focus = aid;
+		qs_audio_activate(st, aid);
 		return;
 	}
 }
@@ -1716,6 +1950,7 @@ void view_render_popover(shell_state_t *st, ui_surface_t *s,
 	case VIEW_CALENDAR:       render_calendar(st, s, fonts, card_x, card_y); break;
 	case VIEW_QUICK_SETTINGS: render_quick_settings(st, s, fonts, card_x, card_y); break;
 	case VIEW_WALLPAPER:      render_wallpaper_menu(st, s, fonts, card_x, card_y); break;
+	case VIEW_NOTIFICATIONS:  notif_render(st, s, fonts, card_x, card_y, st->view_h); break;
 	default: break;
 	}
 }
@@ -1731,6 +1966,13 @@ void view_pointer_move(shell_state_t *st, int rel_x, int rel_y)
 			int np = slider_pct_from_x(rel_x, 0);
 			if (np != st->qs.vol_pct || st->qs.vol_muted) {
 				ipc_set_volume(&st->qs, np);
+				changed = true;
+			}
+		} else if (st->dragging_mic) {
+			int np = slider_pct_from_x(rel_x, 0);
+			int di = audio_default_index(&st->audio, AUDIO_INPUT);
+			if (di >= 0 && (np != st->audio.sources[di].vol_pct || st->audio.sources[di].muted)) {
+				audio_set_source_volume(&st->audio, np);
 				changed = true;
 			}
 		} else if (st->dragging_bright) {
@@ -1765,10 +2007,11 @@ void view_pointer_button(shell_state_t *st, int rel_x, int rel_y,
 	}
 	if (!pressed) return;
 	switch (st->active_view) {
-	case VIEW_APP_MENU:    click_app_menu(st, rel_x, rel_y, button); break;
-	case VIEW_WINDOW_MENU: click_window_menu(st, rel_x, rel_y, button); break;
-	case VIEW_CALENDAR:    click_calendar(st, rel_x, rel_y, button); break;
-	case VIEW_WALLPAPER:   click_wallpaper_menu(st, rel_x, rel_y, button); break;
+	case VIEW_APP_MENU:      click_app_menu(st, rel_x, rel_y, button); break;
+	case VIEW_WINDOW_MENU:   click_window_menu(st, rel_x, rel_y, button); break;
+	case VIEW_CALENDAR:      click_calendar(st, rel_x, rel_y, button); break;
+	case VIEW_WALLPAPER:     click_wallpaper_menu(st, rel_x, rel_y, button); break;
+	case VIEW_NOTIFICATIONS: notif_click(st, rel_x, rel_y, button, st->view_h); break;
 	default: break;
 	}
 }
@@ -1793,7 +2036,64 @@ void view_pointer_scroll(shell_state_t *st, int delta_steps)
 	} else if (st->active_view == VIEW_CALENDAR) {
 		if (delta_steps > 0) cal_next_month(st);
 		else cal_prev_month(st);
+	} else if (st->active_view == VIEW_NOTIFICATIONS) {
+		notif_scroll(st, delta_steps);
+	} else if (st->active_view == VIEW_QUICK_SETTINGS) {
+		int cy = st->hover_y >= 0 ? (st->hover_y + st->qs_scroll) : -1;
+		int step = -delta_steps * 5;
+		if (cy >= VOL_ROW_Y && cy < VOL_ROW_Y + 48) {
+			ipc_set_volume(&st->qs, st->qs.vol_pct + step);
+			st->want_redraw = true;
+			return;
+		}
+		if (audio_has_mic(&st->audio) && cy >= MIC_ROW_Y && cy < MIC_ROW_Y + 48) {
+			int di = audio_default_index(&st->audio, AUDIO_INPUT);
+			int cur = di >= 0 ? st->audio.sources[di].vol_pct : 0;
+			int np = cur + step;
+			if (np < 0) np = 0;
+			if (np > 100) np = 100;
+			audio_set_source_volume(&st->audio, np);
+			st->want_redraw = true;
+			return;
+		}
+		int by = qs_bright_row_y(st);
+		if (cy >= by && cy < by + 48) {
+			ipc_set_brightness(&st->qs, &st->wm, st->qs.bright_pct + step);
+			st->want_redraw = true;
+			return;
+		}
+		int content_h = qs_content_height(st);
+		int view_h = st->view_h > 0 ? st->view_h : content_h;
+		int max_s = content_h - view_h;
+		if (max_s > 0) {
+			int prev = st->qs_scroll;
+			st->qs_scroll += delta_steps * 36;
+			if (st->qs_scroll < 0) st->qs_scroll = 0;
+			if (st->qs_scroll > max_s) st->qs_scroll = max_s;
+			if (st->qs_scroll != prev) st->want_redraw = true;
+		}
 	}
+}
+
+static void qs_scroll_focus_into_view(shell_state_t *st)
+{
+	int y = 0, h = 44;
+	if (st->qs_focus == 401) { y = VOL_ROW_Y; h = 48; }
+	else if (st->qs_focus == 403) { y = MIC_ROW_Y; h = 48; }
+	else if (st->qs_focus == 402) { y = qs_bright_row_y(st); h = 48; }
+	else if (!qs_audio_item_span(st, st->qs_focus, qs_audio_y(st), &y, &h)) return;
+
+	int content_h = qs_content_height(st);
+	int view_h = st->view_h > 0 ? st->view_h : content_h;
+	int max_s = content_h - view_h;
+	if (max_s <= 0) {
+		st->qs_scroll = 0;
+		return;
+	}
+	if (y - 12 < st->qs_scroll) st->qs_scroll = y - 12;
+	if (y + h + 12 > st->qs_scroll + view_h) st->qs_scroll = y + h + 12 - view_h;
+	if (st->qs_scroll < 0) st->qs_scroll = 0;
+	if (st->qs_scroll > max_s) st->qs_scroll = max_s;
 }
 
 void view_key_event(shell_state_t *st, uint32_t keysym, const char *utf8)
@@ -1922,6 +2222,71 @@ void view_key_event(shell_state_t *st, uint32_t keysym, const char *utf8)
 		else if (keysym == XKB_KEY_t || keysym == XKB_KEY_T) {
 			cal_set_today(st);
 			st->want_redraw = true;
+		}
+		return;
+	}
+
+	if (st->active_view == VIEW_NOTIFICATIONS) {
+		notif_key(st, keysym);
+		return;
+	}
+
+	if (st->active_view == VIEW_QUICK_SETTINGS) {
+		if ((keysym == XKB_KEY_m || keysym == XKB_KEY_M) && audio_has_mic(&st->audio)) {
+			audio_toggle_source_mute(&st->audio);
+			st->want_redraw = true;
+			return;
+		}
+		int ids[96];
+		int n = 0;
+		ids[n++] = 401;
+		if (audio_has_mic(&st->audio)) ids[n++] = 403;
+		ids[n++] = 402;
+		n += qs_audio_focus_ids(st, ids + n, (int)(sizeof(ids) / sizeof(ids[0])) - n);
+
+		if (keysym == XKB_KEY_Down || keysym == XKB_KEY_Tab ||
+		    keysym == XKB_KEY_Up || keysym == XKB_KEY_ISO_Left_Tab) {
+			bool back = (keysym == XKB_KEY_Up || keysym == XKB_KEY_ISO_Left_Tab);
+			int idx = -1;
+			for (int i = 0; i < n; i++) {
+				if (ids[i] == st->qs_focus) { idx = i; break; }
+			}
+			if (idx < 0) idx = back ? n - 1 : 0;
+			else idx = back ? (idx + n - 1) % n : (idx + 1) % n;
+			st->qs_focus = ids[idx];
+			qs_scroll_focus_into_view(st);
+			st->want_redraw = true;
+			return;
+		}
+		if (keysym == XKB_KEY_Left || keysym == XKB_KEY_Right) {
+			int d = (keysym == XKB_KEY_Right) ? 5 : -5;
+			if (st->qs_focus == 401) {
+				ipc_set_volume(&st->qs, st->qs.vol_pct + d);
+				st->want_redraw = true;
+			} else if (st->qs_focus == 403 && audio_has_mic(&st->audio)) {
+				int di = audio_default_index(&st->audio, AUDIO_INPUT);
+				int np = (di >= 0 ? st->audio.sources[di].vol_pct : 0) + d;
+				if (np < 0) np = 0;
+				if (np > 100) np = 100;
+				audio_set_source_volume(&st->audio, np);
+				st->want_redraw = true;
+			} else if (st->qs_focus == 402) {
+				ipc_set_brightness(&st->qs, &st->wm, st->qs.bright_pct + d);
+				st->want_redraw = true;
+			}
+			return;
+		}
+		if (keysym == XKB_KEY_Return || keysym == XKB_KEY_KP_Enter || keysym == XKB_KEY_space) {
+			if (st->qs_focus == 401) {
+				ipc_toggle_mute(&st->qs);
+				st->want_redraw = true;
+			} else if (st->qs_focus == 403 && audio_has_mic(&st->audio)) {
+				audio_toggle_source_mute(&st->audio);
+				st->want_redraw = true;
+			} else if (st->qs_focus >= QS_ID_OUT_SELECT) {
+				qs_audio_activate(st, st->qs_focus);
+				qs_scroll_focus_into_view(st);
+			}
 		}
 	}
 }

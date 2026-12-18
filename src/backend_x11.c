@@ -73,6 +73,13 @@ typedef struct x11_ctx {
 	bool was_dock_expanded;
 	uint16_t prev_dock_btn_mask;
 
+	/* Notification toast override-redirect window (X11 server mode) */
+	xcb_window_t toast_win;
+	bool toast_mapped;
+	int toast_x, toast_y, toast_w, toast_h;
+	uint32_t *toast_pixels;
+	uint32_t *toast_bg;
+
 	uint64_t last_bg_poll_ms;
 	time_t last_theme_mtime;
 	int wm_sub_fd;
@@ -409,7 +416,8 @@ static void x11_save_prev_focus(x11_ctx_t *ctx)
 		ctx->conn, xcb_get_input_focus(ctx->conn), NULL);
 	if (!rep)
 		return;
-	if (rep->focus != ctx->pop_win && rep->focus != ctx->dock_win)
+	if (rep->focus != ctx->pop_win && rep->focus != ctx->dock_win &&
+	    rep->focus != ctx->toast_win)
 		ctx->saved_focus_win = rep->focus;
 	free(rep);
 }
@@ -644,6 +652,77 @@ static void x11_dock_render(x11_ctx_t *ctx)
 	ctx->st->want_dock_redraw = false;
 }
 
+static void x11_toast_hide(x11_ctx_t *ctx)
+{
+	if (ctx->toast_win && ctx->toast_mapped) {
+		xcb_unmap_window(ctx->conn, ctx->toast_win);
+		xcb_flush(ctx->conn);
+		ctx->toast_mapped = false;
+	}
+}
+
+static void x11_toast_render(x11_ctx_t *ctx)
+{
+	ctx->st->want_toast_redraw = false;
+	if (!ctx->toast_win || !ctx->toast_pixels || !ctx->toast_bg)
+		return;
+	if (!ctx->st->toast_visible) {
+		x11_toast_hide(ctx);
+		return;
+	}
+
+	int mon_x = 0, mon_y = 0, mon_w = ctx->scr_w, mon_h = ctx->scr_h;
+	x11_get_active_monitor(ctx, &mon_x, &mon_y, &mon_w, &mon_h);
+	int bar_h = ctx->st->wm.bar_height > 0 ? ctx->st->wm.bar_height : 38;
+	int tw = TOAST_W;
+	int th = toast_height(ctx->st);
+	int tx = mon_x + mon_w - tw - 12;
+	int ty = mon_y + bar_h + 10;
+	if (tx < mon_x + 8) tx = mon_x + 8;
+
+	bool geom_changed = (!ctx->toast_mapped || tx != ctx->toast_x ||
+	                     ty != ctx->toast_y || tw != ctx->toast_w || th != ctx->toast_h);
+	ctx->toast_x = tx;
+	ctx->toast_y = ty;
+	ctx->toast_w = tw;
+	ctx->toast_h = th;
+
+	const curve_theme_t *t = shell_state_theme(ctx->st);
+	if (geom_changed) {
+		xcb_pixmap_t pmap = query_root_wallpaper_pixmap(ctx);
+		if (pmap != XCB_NONE) {
+			sample_drawable_rect(ctx, pmap, tx, ty, tw, th, ctx->toast_bg, t->bg_popover);
+		} else {
+			for (int i = 0; i < tw * th; i++)
+				ctx->toast_bg[i] = t->bg_popover | 0xFF000000u;
+		}
+		uint32_t vals[5] = {
+			(uint32_t)tx, (uint32_t)ty, (uint32_t)tw, (uint32_t)th,
+			XCB_STACK_MODE_ABOVE
+		};
+		xcb_configure_window(ctx->conn, ctx->toast_win,
+		                     XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+		                     XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT |
+		                     XCB_CONFIG_WINDOW_STACK_MODE, vals);
+	}
+
+	ui_surface_t surf;
+	if (!ui_surface_init(&surf, ctx->toast_pixels, tw, th))
+		return;
+	toast_render(ctx->st, &surf, ctx->fonts);
+	ui_surface_fini(&surf);
+
+	if (geom_changed) {
+		x11_apply_window_shape(ctx, ctx->toast_win, ctx->toast_pixels, tw, th, false);
+	}
+	if (!ctx->toast_mapped) {
+		xcb_map_window(ctx->conn, ctx->toast_win);
+		ctx->toast_mapped = true;
+	}
+	blit_composited_to_window(ctx, ctx->toast_win, ctx->toast_pixels,
+	                          ctx->toast_bg, tw, tw, th, t->bg_popover);
+}
+
 static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 {
 	uint8_t type = ev->response_type & ~0x80u;
@@ -655,6 +734,8 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 			ctx->st->want_redraw = true;
 		else if (e->window == ctx->dock_win && ctx->dock_mapped)
 			ctx->st->want_dock_redraw = true;
+		else if (e->window == ctx->toast_win && ctx->toast_mapped)
+			ctx->st->want_toast_redraw = true;
 		break;
 	}
 	case XCB_PROPERTY_NOTIFY: {
@@ -747,7 +828,8 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 			int rx = e->root_x - ctx->card_x;
 			int ry = e->root_y - ctx->card_y;
 			bool inside = (rx >= 0 && rx < ctx->card_w && ry >= 0 && ry < ctx->card_h);
-			if (pressed && !inside && !ctx->st->dragging_vol && !ctx->st->dragging_bright) {
+			if (pressed && !inside && !ctx->st->dragging_vol &&
+			    !ctx->st->dragging_bright && !ctx->st->dragging_mic) {
 				if (ctx->st->dock_expanded)
 					dock_collapse(ctx->st, false);
 				shell_notify_outside_dismiss(ctx->st);
@@ -755,6 +837,8 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 			}
 			if (e->detail >= 1 && e->detail <= 3)
 				view_pointer_button(ctx->st, rx, ry, e->detail, pressed);
+		} else if (e->event == ctx->toast_win && pressed) {
+			toast_click(ctx->st);
 		} else if (e->event == ctx->dock_win) {
 			if (pressed && (e->detail == 4 || e->detail == 5)) {
 				dock_pointer_scroll(ctx->st, e->detail == 4 ? -1 : 1);
@@ -1087,6 +1171,24 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 		x11_dock_render(&ctx);
 	}
 
+	if (opts->daemon_mode) {
+		int th = toast_height(st);
+		ctx.toast_pixels = calloc((size_t)TOAST_W * (size_t)th, sizeof(uint32_t));
+		ctx.toast_bg = calloc((size_t)TOAST_W * (size_t)th, sizeof(uint32_t));
+		uint32_t tmask = XCB_CW_BACK_PIXMAP | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK;
+		uint32_t tvals[3] = {
+			XCB_BACK_PIXMAP_NONE, 1u,
+			XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS
+		};
+		ctx.toast_win = xcb_generate_id(ctx.conn);
+		xcb_create_window(ctx.conn, XCB_COPY_FROM_PARENT, ctx.toast_win, ctx.screen->root,
+		                  0, 48, (uint16_t)TOAST_W, (uint16_t)th, 0,
+		                  XCB_WINDOW_CLASS_INPUT_OUTPUT, ctx.screen->root_visual,
+		                  tmask, tvals);
+		curve_x11_apply_window_cursor(ctx.conn, ctx.toast_win, ctx.cursor);
+		shell_notif_start(st, true);
+	}
+
 	ctx.wm_sub_fd = ipc_wm_subscribe();
 
 	if (opts->initial_view != VIEW_NONE) {
@@ -1117,11 +1219,14 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 
 		if (st->want_dock_redraw && ctx.dock_win)
 			x11_dock_render(&ctx);
+		if (st->want_toast_redraw && ctx.toast_win)
+			x11_toast_render(&ctx);
 
-		struct pollfd fds[3];
+		struct pollfd fds[4];
 		nfds_t nfds = 1;
 		int listen_idx = -1;
 		int sub_idx = -1;
+		int notif_idx = -1;
 		fds[0].fd = xfd;
 		fds[0].events = POLLIN;
 		fds[0].revents = 0;
@@ -1139,12 +1244,21 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 			fds[nfds].revents = 0;
 			nfds++;
 		}
+		int nfd = shell_notif_fd(st);
+		if (nfd >= 0) {
+			notif_idx = (int)nfds;
+			fds[nfds].fd = nfd;
+			fds[nfds].events = POLLIN;
+			fds[nfds].revents = 0;
+			nfds++;
+		}
 
 		bool pending_kb_grab = (ctx.pop_mapped &&
 		                        view_needs_text_input(st->active_view) &&
 		                        !ctx.pop_kb_grabbed);
 		int poll_ms = pending_kb_grab ? 20 :
-		              ((ctx.dock_mapped && (st->dock_expanded || st->dock_rearm_leave)) ? 60 : 500);
+		              ((ctx.dock_mapped && (st->dock_expanded || st->dock_rearm_leave)) ? 60 :
+		               (st->toast_visible ? 150 : 500));
 		int pr = poll(fds, nfds, poll_ms);
 		if (pr < 0) {
 			if (errno == EINTR) continue;
@@ -1169,6 +1283,10 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 		if (sub_idx >= 0 && (fds[sub_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
 			drain_wm_sub_x11(&ctx);
 		}
+		if (notif_idx >= 0 && (fds[notif_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+			shell_notif_dispatch(st);
+		}
+		shell_notif_tick(st);
 		if (ctx.pop_mapped && view_needs_text_input(st->active_view) && !ctx.pop_kb_grabbed) {
 			x11_acquire_pop_keyboard(&ctx, true);
 		}
@@ -1177,12 +1295,16 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 	}
 
 	if (ctx.wm_sub_fd >= 0) close(ctx.wm_sub_fd);
+	x11_toast_hide(&ctx);
 	x11_pop_hide(&ctx);
+	free(ctx.toast_pixels);
+	free(ctx.toast_bg);
 	free(ctx.pop_pixels);
 	free(ctx.pop_bg);
 	free(ctx.dock_pixels);
 	free(ctx.dock_bg_cache);
 	if (ctx.back_pmap) xcb_free_pixmap(ctx.conn, ctx.back_pmap);
+	if (ctx.toast_win) xcb_destroy_window(ctx.conn, ctx.toast_win);
 	if (ctx.dock_win) xcb_destroy_window(ctx.conn, ctx.dock_win);
 	if (ctx.pop_win) xcb_destroy_window(ctx.conn, ctx.pop_win);
 	if (ctx.cursor != XCB_NONE) xcb_free_cursor(ctx.conn, ctx.cursor);

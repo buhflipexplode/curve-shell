@@ -30,6 +30,10 @@
 #define PB_VOLUME_LOW         0xE041
 #define PB_VOLUME_MED         0xE042
 #define PB_VOLUME_HIGH        0xE043
+#define PB_SPEAKER            0xE044
+#define PB_HEADPHONES         0xE045
+#define PB_MIC                0xE048
+#define PB_MIC_MUTE           0xE049
 #define PB_PLAY               0xE04A
 #define PB_PAUSE              0xE04B
 #define PB_PREV               0xE04D
@@ -53,14 +57,19 @@
 #define PB_DARK_MODE          0xE0AB
 #define PB_LIGHT_MODE         0xE0AC
 
+#define PB_USB                0xE0B1
 #define PB_BELL               0xE0C0
+#define PB_BELL_BADGE         0xE0C1
 #define PB_BELL_OFF           0xE0C2
 #define PB_CLOCK              0xE0C4
 #define PB_CALENDAR           0xE0C7
 #define PB_FOLDER             0xE0E0
+#define PB_TRASH              0xE0E5
 #define PB_SCREENSHOT         0xE0ED
 #define PB_COLOR_PICKER       0xE0EF
 
+#define PB_CHEVRON_UP         0xE100
+#define PB_CHEVRON_DOWN       0xE101
 #define PB_CHEVRON_LEFT       0xE102
 #define PB_CHEVRON_RIGHT      0xE103
 #define PB_CHECK              0xE10D
@@ -73,6 +82,9 @@
 #define PB_APP_CODE           0xE133
 #define PB_APP_TEXT           0xE134
 #define PB_APP_IMAGE          0xE138
+#define PB_MIC_LOW            0xE146
+#define PB_MIC_MED            0xE147
+#define PB_MIC_HIGH           0xE148
 #define PB_CURVE_LINUX        0xE15A
 
 #endif /* CURVE_SHELL_PEBBLE_H */

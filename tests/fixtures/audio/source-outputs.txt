@@ -1,0 +1,1 @@
+419	60	407	PipeWire	s16le 1ch 48000Hz

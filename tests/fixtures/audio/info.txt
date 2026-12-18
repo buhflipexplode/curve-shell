@@ -1,0 +1,15 @@
+Server String: /run/user/1000/pulse/native
+Library Protocol Version: 35
+Server Protocol Version: 35
+Is Local: yes
+Client Index: 777
+Tile Size: 65472
+User Name: lesserfield
+Host Name: curve
+Server Name: PulseAudio (on PipeWire 1.4.7)
+Server Version: 15.0.0
+Default Sample Specification: float32le 2ch 48000Hz
+Default Channel Map: front-left,front-right
+Default Sink: alsa_output._sys_devices_pci0000_00_0000_00_08.1_0000_09_00.3_usb3_3-3_3-3_1.0_sound_card2.analog-stereo
+Default Source: alsa_input._sys_devices_pci0000_00_0000_00_01.2_0000_02_00.0_usb1_1-2_1-2_1.2_sound_card3.analog-stereo
+Cookie: 04ee:ea3b
