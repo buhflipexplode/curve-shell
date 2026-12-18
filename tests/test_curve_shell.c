@@ -1418,6 +1418,56 @@ static void test_wave35_3mode_vertical_and_smart_dock(void)
 	printf("PASS: test_wave35_3mode_vertical_and_smart_dock\n");
 }
 
+static void test_wave36_ctx_churn_and_vertical_safety(void)
+{
+	char tmpdir[] = "/tmp/curve-shell-w36-XXXXXX";
+	assert(mkdtemp(tmpdir) != NULL);
+	char conf[300];
+	snprintf(conf, sizeof(conf), "%s/dock.conf", tmpdir);
+	setenv("CURVE_DOCK_CONF", conf, 1);
+
+	shell_state_t st;
+	shell_state_init(&st);
+	dock_set_mode(&st, DOCK_MODE_VERTICAL);
+
+	/* Simulate two unpinned running apps appended after pinned apps */
+	st.wm_wins.count = 2;
+	st.wm_wins.items[0].id = 101;
+	st.wm_wins.items[0].ws = 1;
+	snprintf(st.wm_wins.items[0].app_id, sizeof(st.wm_wins.items[0].app_id), "unpinned-alpha");
+	st.wm_wins.items[1].id = 102;
+	st.wm_wins.items[1].ws = 1;
+	snprintf(st.wm_wins.items[1].app_id, sizeof(st.wm_wins.items[1].app_id), "unpinned-beta");
+	dock_rebuild_entries(&st);
+
+	int alpha_idx = -1;
+	for (int i = 0; i < st.dock_entry_count; i++) {
+		if (strcmp(st.dock_entries[i].id, "unpinned-alpha") == 0) {
+			alpha_idx = i;
+			break;
+		}
+	}
+	assert(alpha_idx >= 0);
+
+	/* Open context menu on unpinned-alpha */
+	dock_build_ctx_menu(&st.dock_ctx, &st.dock_entries[alpha_idx], alpha_idx,
+	                    st.dock_pinned_count, DOCK_MODE_VERTICAL, 180, 200, VDOCK_SURF_W, 500);
+	assert(st.dock_ctx.open == true);
+	assert(st.dock_ctx.entry_idx == alpha_idx);
+
+	/* Now unpinned-alpha closes so unpinned-beta shifts into alpha_idx */
+	st.wm_wins.count = 1;
+	st.wm_wins.items[0] = st.wm_wins.items[1];
+	dock_rebuild_entries(&st);
+	assert(st.dock_ctx.open == false);
+
+	shell_state_fini(&st);
+	unsetenv("CURVE_DOCK_CONF");
+	unlink(conf);
+	rmdir(tmpdir);
+	printf("PASS: test_wave36_ctx_churn_and_vertical_safety\n");
+}
+
 int main(void)
 {
 	test_calendar_math();
@@ -1437,6 +1487,7 @@ int main(void)
 	test_app_menu_pin_and_dock_context_menu();
 	test_dock_revolver_fixed_size_and_cyclic_scroll();
 	test_wave35_3mode_vertical_and_smart_dock();
-	printf("ALL CURVE-SHELL 0.2.7 UNIT TESTS PASSED\n");
+	test_wave36_ctx_churn_and_vertical_safety();
+	printf("ALL CURVE-SHELL 0.2.8 UNIT TESTS PASSED\n");
 	return 0;
 }

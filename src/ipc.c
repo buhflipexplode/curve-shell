@@ -78,15 +78,18 @@ bool ipc_find_wm_socket(char *out, size_t cap)
 	return false;
 }
 
+static uint64_t ipc_monotonic_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 static bool unix_exchange(const char *sock_path, const char *req,
                           char *reply, size_t reply_cap, bool multi_line)
 {
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	if (fd < 0) return false;
-
-	struct timeval tv = { .tv_sec = 0, .tv_usec = 300000 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
 	struct sockaddr_un sun;
 	memset(&sun, 0, sizeof(sun));
@@ -97,9 +100,22 @@ static bool unix_exchange(const char *sock_path, const char *req,
 	}
 	safe_copy(sun.sun_path, sizeof(sun.sun_path), sock_path);
 
+	uint64_t deadline = ipc_monotonic_ms() + 200ULL;
+
 	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
-		close(fd);
-		return false;
+		if (errno != EINPROGRESS) {
+			close(fd);
+			return false;
+		}
+		int rem = (int)(deadline > ipc_monotonic_ms() ? (deadline - ipc_monotonic_ms()) : 1);
+		struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+		int pr = poll(&pfd, 1, rem);
+		int so_err = 0;
+		socklen_t sl = sizeof(so_err);
+		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) < 0 || so_err != 0) {
+			close(fd);
+			return false;
+		}
 	}
 
 	size_t rlen = strlen(req);
@@ -112,8 +128,21 @@ static bool unix_exchange(const char *sock_path, const char *req,
 	if (rlen == 0 || sendbuf[rlen - 1] != '\n')
 		sendbuf[rlen++] = '\n';
 
-	ssize_t wr = write(fd, sendbuf, rlen);
-	if (wr != (ssize_t)rlen) {
+	size_t sent = 0;
+	while (sent < rlen) {
+		ssize_t wr = send(fd, sendbuf + sent, rlen - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+		if (wr > 0) {
+			sent += (size_t)wr;
+			continue;
+		}
+		if (wr < 0 && errno == EINTR) continue;
+		if (wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			uint64_t now = ipc_monotonic_ms();
+			if (now >= deadline) { close(fd); return false; }
+			struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+			if (poll(&pfd, 1, (int)(deadline - now)) <= 0) { close(fd); return false; }
+			continue;
+		}
 		close(fd);
 		return false;
 	}
@@ -123,16 +152,29 @@ static bool unix_exchange(const char *sock_path, const char *req,
 		reply[0] = '\0';
 		while (total + 1 < reply_cap) {
 			ssize_t rd = read(fd, reply + total, reply_cap - 1 - total);
-			if (rd <= 0) break;
-			total += (size_t)rd;
-			reply[total] = '\0';
-			if (!multi_line) {
-				if (strchr(reply, '\n') != NULL) break;
-			} else {
-				if (strstr(reply, "\nEND\n") != NULL ||
-				    strncmp(reply, "END\n", 4) == 0)
-					break;
+			if (rd > 0) {
+				total += (size_t)rd;
+				reply[total] = '\0';
+				if (!multi_line) {
+					if (strchr(reply, '\n') != NULL) break;
+				} else {
+					if (strstr(reply, "\nEND\n") != NULL ||
+					    strncmp(reply, "END\n", 4) == 0)
+						break;
+				}
+				continue;
 			}
+			if (rd == 0) break;
+			if (errno == EINTR) continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				uint64_t now = ipc_monotonic_ms();
+				if (now >= deadline) break;
+				struct pollfd pfd = { .fd = fd, .events = POLLIN };
+				int pr = poll(&pfd, 1, (int)(deadline - now));
+				if (pr <= 0) break;
+				continue;
+			}
+			break;
 		}
 	}
 	close(fd);
@@ -465,10 +507,21 @@ int ipc_wm_subscribe(void)
 		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 
 	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
-		close(fd);
-		return -1;
+		if (errno != EINPROGRESS) {
+			close(fd);
+			return -1;
+		}
+		struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+		int so_err = 0;
+		socklen_t sl = sizeof(so_err);
+		if (poll(&pfd, 1, 100) <= 0 ||
+		    getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) < 0 ||
+		    so_err != 0) {
+			close(fd);
+			return -1;
+		}
 	}
-	ssize_t wr = send(fd, "subscribe\n", 10, MSG_NOSIGNAL);
+	ssize_t wr = send(fd, "subscribe\n", 10, MSG_NOSIGNAL | MSG_DONTWAIT);
 	if (wr != 10) {
 		close(fd);
 		return -1;

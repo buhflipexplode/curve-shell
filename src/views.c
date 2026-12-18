@@ -62,6 +62,12 @@ static void dock_normalize_scroll(shell_state_t *st)
 void dock_rebuild_entries(shell_state_t *st)
 {
 	if (!st) return;
+	char prev_ctx_id[64] = "";
+	if (st->dock_ctx.open && st->dock_ctx.entry_idx >= 0 &&
+	    st->dock_ctx.entry_idx < st->dock_entry_count) {
+		snprintf(prev_ctx_id, sizeof(prev_ctx_id), "%s",
+		         st->dock_entries[st->dock_ctx.entry_idx].id);
+	}
 	/* Also keep legacy dock_items[] populated for any tests reading dock_items[] directly */
 	int resolved_n = dock_resolve_items(&st->dock_cfg, &st->apps,
 	                                    st->dock_items, DOCK_MAX_PINNED);
@@ -70,6 +76,13 @@ void dock_rebuild_entries(shell_state_t *st)
 	                                          &st->wm_wins, &st->wm,
 	                                          st->dock_entries, DOCK_MAX_ENTRIES,
 	                                          &st->dock_pinned_count);
+	if (st->dock_ctx.open && prev_ctx_id[0]) {
+		if (st->dock_ctx.entry_idx < 0 ||
+		    st->dock_ctx.entry_idx >= st->dock_entry_count ||
+		    strcasecmp(st->dock_entries[st->dock_ctx.entry_idx].id, prev_ctx_id) != 0) {
+			dock_close_ctx_menu(st);
+		}
+	}
 	/* Keep legacy dock_items[] mirrored for first DOCK_MAX_PINNED entries */
 	int mirror = st->dock_entry_count < DOCK_MAX_PINNED ? st->dock_entry_count : DOCK_MAX_PINNED;
 	for (int i = 0; i < mirror; i++) {

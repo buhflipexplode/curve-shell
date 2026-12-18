@@ -3,6 +3,7 @@
 #include "x11_cursor.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -1163,6 +1164,7 @@ static void x11_poll_expanded_dock(x11_ctx_t *ctx)
 static void drain_wm_sub_x11(x11_ctx_t *ctx)
 {
 	if (ctx->wm_sub_fd < 0) return;
+	bool got_push = false;
 	for (;;) {
 		if (ctx->wm_sub_len + 1 >= sizeof(ctx->wm_sub_buf))
 			ctx->wm_sub_len = 0;
@@ -1179,8 +1181,7 @@ static void drain_wm_sub_x11(x11_ctx_t *ctx)
 				bool has_th = false, th_light = false;
 				if (ipc_wm_parse_json_push(start, &new_ws, &has_th, &th_light)) {
 					shell_on_wm_ws_update(ctx->st, new_ws, has_th, th_light);
-					ipc_wm_get_status(&ctx->st->wm);
-					dock_refresh_windows(ctx->st);
+					got_push = true;
 				}
 				start = nl + 1;
 			}
@@ -1202,6 +1203,10 @@ static void drain_wm_sub_x11(x11_ctx_t *ctx)
 			}
 			break;
 		}
+	}
+	if (got_push) {
+		ipc_wm_get_status(&ctx->st->wm);
+		dock_refresh_windows(ctx->st);
 	}
 }
 
@@ -1265,6 +1270,16 @@ static void accept_ipc_client_x11(x11_ctx_t *ctx)
 	int cfd = accept(ctx->opts->listen_fd, NULL, NULL);
 	if (cfd < 0) return;
 
+	fcntl(cfd, F_SETFD, FD_CLOEXEC);
+	int fl = fcntl(cfd, F_GETFL, 0);
+	if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+
+	struct pollfd pfd = { .fd = cfd, .events = POLLIN };
+	if (poll(&pfd, 1, 50) <= 0) {
+		close(cfd);
+		return;
+	}
+
 	char buf[256] = "";
 	ssize_t n = read(cfd, buf, sizeof(buf) - 1);
 	if (n > 0) {
@@ -1273,7 +1288,7 @@ static void accept_ipc_client_x11(x11_ctx_t *ctx)
 		bool should_quit = false;
 		shell_handle_ipc_command(ctx->st, buf, reply, sizeof(reply), &should_quit);
 		if (reply[0]) {
-			ssize_t wr = write(cfd, reply, strlen(reply));
+			ssize_t wr = send(cfd, reply, strlen(reply), MSG_NOSIGNAL | MSG_DONTWAIT);
 			(void)wr;
 		}
 		if (should_quit) ctx->quit = true;

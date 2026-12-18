@@ -96,6 +96,9 @@ typedef struct wl_ctx {
 	wl_shm_buf_t dock_bufs[WL_BUF_RING_SIZE];
 	int dock_w;
 	int dock_h;
+	int dock_req_w;
+	int dock_req_h;
+	int dock_kb_mode; /* -1=unset, 0=none, 1=on_demand */
 	bool dock_configured;
 	int dock_region_mode; /* 0=unset, 1=corner-col, 2=corner-exp, 3=vert-tuck, 4=vert-idle, 5=vert-hov, 6=vert-ctx */
 	bool dock_region_ctx_open;
@@ -442,6 +445,9 @@ static void dock_destroy_wl(wl_ctx_t *ctx)
 	shm_ring_destroy(ctx->dock_bufs);
 	ctx->dock_bound_output = NULL;
 	ctx->dock_configured = false;
+	ctx->dock_req_w = 0;
+	ctx->dock_req_h = 0;
+	ctx->dock_kb_mode = -1;
 	ctx->dock_region_mode = 0;
 	ctx->dock_region_ctx_open = false;
 }
@@ -609,19 +615,31 @@ static void dock_render_wl(wl_ctx_t *ctx)
 		target_h = target_w;
 	}
 
-	if (ctx->dock_w != target_w || ctx->dock_h != target_h) {
-		ctx->dock_region_mode = 0;
-		if (ctx->layer_shell_ver >= 4) {
-			bool want_kb = (ctx->st->dock_mode == DOCK_MODE_CORNER && ctx->st->dock_expanded) ||
-			               ctx->st->dock_ctx.open;
+	if (ctx->layer_shell_ver >= 4 && ctx->dock_layer) {
+		int want_kb = ((ctx->st->dock_mode == DOCK_MODE_CORNER && ctx->st->dock_expanded) ||
+		               ctx->st->dock_ctx.open) ? 1 : 0;
+		if (ctx->dock_kb_mode != want_kb) {
 			zwlr_layer_surface_v1_set_keyboard_interactivity(
 				ctx->dock_layer,
 				want_kb ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
 				        : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+			ctx->dock_kb_mode = want_kb;
 		}
-		zwlr_layer_surface_v1_set_size(ctx->dock_layer, (uint32_t)target_w, (uint32_t)target_h);
-		wl_surface_commit(ctx->dock_surface);
-		return;
+	}
+
+	if (ctx->dock_w != target_w || ctx->dock_h != target_h) {
+		if (ctx->dock_req_w != target_w || ctx->dock_req_h != target_h) {
+			ctx->dock_req_w = target_w;
+			ctx->dock_req_h = target_h;
+			ctx->dock_region_mode = 0;
+			zwlr_layer_surface_v1_set_size(ctx->dock_layer, (uint32_t)target_w, (uint32_t)target_h);
+			wl_surface_commit(ctx->dock_surface);
+			ctx->st->want_dock_redraw = false;
+			return;
+		}
+		/* Compositor already configured a clamped size for this target; render safely at (dock_w, dock_h) */
+		if (ctx->dock_w <= 0 || ctx->dock_h <= 0)
+			return;
 	}
 
 	wl_shm_buf_t *b = shm_ring_acquire(ctx->shm, ctx->dock_bufs, ctx->dock_w, ctx->dock_h);
@@ -652,8 +670,13 @@ static void dock_layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
 {
 	wl_ctx_t *ctx = data;
 	zwlr_layer_surface_v1_ack_configure(ls, serial);
+	if (w == 0 || h == 0) return;
 	ctx->dock_w = (int)w;
 	ctx->dock_h = (int)h;
+	if (ctx->dock_req_w == 0 || ctx->dock_req_h == 0) {
+		ctx->dock_req_w = (int)w;
+		ctx->dock_req_h = (int)h;
+	}
 	ctx->dock_configured = true;
 	ctx->dock_region_mode = 0;
 	dock_render_wl(ctx);
@@ -679,9 +702,15 @@ static void dock_create_wl(wl_ctx_t *ctx)
 	ctx->dock_bound_output = target_out;
 	ctx->dock_surface_mode = ctx->st->dock_mode;
 	ctx->dock_surface = wl_compositor_create_surface(ctx->compositor);
+	if (!ctx->dock_surface) return;
 	ctx->dock_layer = zwlr_layer_shell_v1_get_layer_surface(
 		ctx->layer_shell, ctx->dock_surface, target_out,
 		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "curve-shell-dock");
+	if (!ctx->dock_layer) {
+		wl_surface_destroy(ctx->dock_surface);
+		ctx->dock_surface = NULL;
+		return;
+	}
 
 	if (ctx->st->dock_mode == DOCK_MODE_VERTICAL) {
 		int ow = 1280, oh = 720;
@@ -696,15 +725,20 @@ static void dock_create_wl(wl_ctx_t *ctx)
 		zwlr_layer_surface_v1_set_anchor(ctx->dock_layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
 		zwlr_layer_surface_v1_set_margin(ctx->dock_layer, bh + 8, 0, 8, 0);
 		zwlr_layer_surface_v1_set_size(ctx->dock_layer, (uint32_t)VDOCK_SURF_W, (uint32_t)sh);
+		ctx->dock_req_w = VDOCK_SURF_W;
+		ctx->dock_req_h = sh;
 	} else {
 		zwlr_layer_surface_v1_set_anchor(ctx->dock_layer,
 			ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
 		zwlr_layer_surface_v1_set_margin(ctx->dock_layer, 0, 0, 0, 0);
 		zwlr_layer_surface_v1_set_size(ctx->dock_layer, DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE);
+		ctx->dock_req_w = DOCK_COLLAPSED_SIZE;
+		ctx->dock_req_h = DOCK_COLLAPSED_SIZE;
 	}
 	zwlr_layer_surface_v1_set_exclusive_zone(ctx->dock_layer, 0);
 	zwlr_layer_surface_v1_set_keyboard_interactivity(
 		ctx->dock_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+	ctx->dock_kb_mode = 0;
 	zwlr_layer_surface_v1_add_listener(ctx->dock_layer, &DOCK_LAYER_LISTENER, ctx);
 	wl_surface_commit(ctx->dock_surface);
 }
@@ -1130,6 +1164,7 @@ static const struct wl_registry_listener REG_LISTENER = {
 static void drain_wm_sub_wl(wl_ctx_t *ctx)
 {
 	if (ctx->wm_sub_fd < 0) return;
+	bool got_push = false;
 	for (;;) {
 		if (ctx->wm_sub_len + 1 >= sizeof(ctx->wm_sub_buf))
 			ctx->wm_sub_len = 0;
@@ -1146,8 +1181,7 @@ static void drain_wm_sub_wl(wl_ctx_t *ctx)
 				bool has_th = false, th_light = false;
 				if (ipc_wm_parse_json_push(start, &new_ws, &has_th, &th_light)) {
 					shell_on_wm_ws_update(ctx->st, new_ws, has_th, th_light);
-					ipc_wm_get_status(&ctx->st->wm);
-					dock_refresh_windows(ctx->st);
+					got_push = true;
 				}
 				start = nl + 1;
 			}
@@ -1169,6 +1203,10 @@ static void drain_wm_sub_wl(wl_ctx_t *ctx)
 			}
 			break;
 		}
+	}
+	if (got_push) {
+		ipc_wm_get_status(&ctx->st->wm);
+		dock_refresh_windows(ctx->st);
 	}
 }
 
@@ -1267,6 +1305,16 @@ static void accept_ipc_client(wl_ctx_t *ctx)
 	int cfd = accept(ctx->opts->listen_fd, NULL, NULL);
 	if (cfd < 0) return;
 
+	fcntl(cfd, F_SETFD, FD_CLOEXEC);
+	int fl = fcntl(cfd, F_GETFL, 0);
+	if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+
+	struct pollfd pfd = { .fd = cfd, .events = POLLIN };
+	if (poll(&pfd, 1, 50) <= 0) {
+		close(cfd);
+		return;
+	}
+
 	char buf[256] = "";
 	ssize_t n = read(cfd, buf, sizeof(buf) - 1);
 	if (n > 0) {
@@ -1275,7 +1323,7 @@ static void accept_ipc_client(wl_ctx_t *ctx)
 		bool should_quit = false;
 		shell_handle_ipc_command(ctx->st, buf, reply, sizeof(reply), &should_quit);
 		if (reply[0]) {
-			ssize_t wr = write(cfd, reply, strlen(reply));
+			ssize_t wr = send(cfd, reply, strlen(reply), MSG_NOSIGNAL | MSG_DONTWAIT);
 			(void)wr;
 		}
 		if (should_quit) ctx->quit = true;
