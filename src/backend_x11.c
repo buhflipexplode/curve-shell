@@ -68,6 +68,7 @@ typedef struct x11_ctx {
 	int prev_dock_x, prev_dock_y, prev_dock_size;
 	bool prev_dock_ctx_open;
 	int prev_dock_ctx_x, prev_dock_ctx_y;
+	int prev_dock_hover_idx;
 	uint32_t *dock_pixels;
 	uint32_t *dock_bg_cache; /* DOCK_EXPANDED_SIZE x DOCK_EXPANDED_SIZE corner wallpaper cache */
 	int dock_bg_mon_x, dock_bg_mon_y, dock_bg_mon_w, dock_bg_mon_h;
@@ -598,6 +599,7 @@ static void x11_dock_hide(x11_ctx_t *ctx)
 	}
 	ctx->prev_dock_size = 0;
 	ctx->prev_dock_ctx_open = false;
+	ctx->prev_dock_hover_idx = -1;
 	ctx->was_dock_expanded = false;
 }
 
@@ -629,10 +631,12 @@ static void x11_dock_render(x11_ctx_t *ctx)
 	                     dy != ctx->prev_dock_y ||
 	                     sz != ctx->prev_dock_size);
 	bool ctx_open = ctx->st->dock_expanded && ctx->st->dock_ctx_open;
+	int cur_hover = (ctx->st->dock_expanded && !ctx_open) ? ctx->st->dock_hover_idx : -1;
 	bool shape_changed = geom_changed ||
 	                     ctx_open != ctx->prev_dock_ctx_open ||
 	                     (ctx_open && (ctx->st->dock_ctx_x != ctx->prev_dock_ctx_x ||
-	                                   ctx->st->dock_ctx_y != ctx->prev_dock_ctx_y));
+	                                   ctx->st->dock_ctx_y != ctx->prev_dock_ctx_y)) ||
+	                     (ctx->st->dock_expanded && cur_hover != ctx->prev_dock_hover_idx);
 
 	ctx->dock_x = dx;
 	ctx->dock_y = dy;
@@ -666,6 +670,7 @@ static void x11_dock_render(x11_ctx_t *ctx)
 		ctx->prev_dock_ctx_open = ctx_open;
 		ctx->prev_dock_ctx_x = ctx->st->dock_ctx_x;
 		ctx->prev_dock_ctx_y = ctx->st->dock_ctx_y;
+		ctx->prev_dock_hover_idx = cur_hover;
 	}
 
 	if (!ctx->dock_mapped) {
@@ -877,8 +882,10 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 		} else if (e->event == ctx->toast_win && pressed) {
 			toast_click(ctx->st);
 		} else if (e->event == ctx->dock_win) {
-			if (pressed && (e->detail == 4 || e->detail == 5)) {
-				dock_pointer_scroll(ctx->st, e->detail == 4 ? -1 : 1);
+			if (pressed && (e->detail == 4 || e->detail == 5 ||
+			                e->detail == 6 || e->detail == 7)) {
+				int step = (e->detail == 4 || e->detail == 6) ? -1 : 1;
+				dock_pointer_scroll(ctx->st, step);
 			} else if (e->detail >= 1 && e->detail <= 3) {
 				dock_pointer_button(ctx->st, e->event_x, e->event_y,
 				                    ctx->dock_size, ctx->dock_size, e->detail, pressed);
@@ -894,7 +901,15 @@ static void handle_x11_event(x11_ctx_t *ctx, xcb_generic_event_t *ev)
 	}
 	case XCB_KEY_PRESS: {
 		xcb_key_press_event_t *e = (xcb_key_press_event_t *)ev;
-		if (!ctx->pop_mapped || !ctx->keysyms) break;
+		if (!ctx->keysyms) break;
+		if (!ctx->pop_mapped) {
+			if (ctx->st->dock_expanded && e->event == ctx->dock_win) {
+				xcb_keysym_t sym = xcb_key_symbols_get_keysym(ctx->keysyms, e->detail, 0);
+				if (sym != XCB_NO_SYMBOL)
+					dock_key_event(ctx->st, (uint32_t)sym);
+			}
+			break;
+		}
 		uint16_t clean_mods = (e->state & 0x00FFu) &
 			~(XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2 | XCB_MOD_MASK_3 | XCB_MOD_MASK_5);
 		bool mod_alt   = (clean_mods & XCB_MOD_MASK_1) != 0;
@@ -1151,7 +1166,7 @@ static void accept_ipc_client_x11(x11_ctx_t *ctx)
 	ssize_t n = read(cfd, buf, sizeof(buf) - 1);
 	if (n > 0) {
 		buf[n] = '\0';
-		char reply[128] = "";
+		char reply[2048] = "";
 		bool should_quit = false;
 		shell_handle_ipc_command(ctx->st, buf, reply, sizeof(reply), &should_quit);
 		if (reply[0]) {
@@ -1172,6 +1187,7 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 	ctx.fonts = fonts;
 	ctx.opts = opts;
 	ctx.wm_sub_fd = -1;
+	ctx.prev_dock_hover_idx = -1;
 
 	setenv("XCURSOR_THEME", "Adwaita", 0);
 	setenv("XCURSOR_SIZE", "24", 0);
@@ -1246,7 +1262,8 @@ int backend_x11_run(shell_state_t *st, const ui_fonts_t *fonts,
 			XCB_BACK_PIXMAP_NONE, 1u,
 			XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_ENTER_WINDOW |
 			XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_POINTER_MOTION |
-			XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE
+			XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE |
+			XCB_EVENT_MASK_KEY_PRESS
 		};
 		ctx.dock_win = xcb_generate_id(ctx.conn);
 		xcb_create_window(ctx.conn, XCB_COPY_FROM_PARENT, ctx.dock_win, ctx.screen->root,

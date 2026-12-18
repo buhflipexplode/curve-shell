@@ -159,7 +159,7 @@ bool dock_config_parse(const char *text, dock_config_t *cfg)
 		size_t len = nl ? (size_t)(nl - p) : strlen(p);
 		if (len > 0 && p[len - 1] == '\r') len--;
 
-		char line[512];
+		char line[8192];
 		if (len >= sizeof(line)) len = sizeof(line) - 1;
 		memcpy(line, p, len);
 		line[len] = '\0';
@@ -245,7 +245,7 @@ bool dock_config_load(dock_config_t *cfg)
 		return false;
 	}
 
-	char buf[4096];
+	char buf[16384];
 	size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
 	fclose(fp);
 	buf[n] = '\0';
@@ -275,7 +275,7 @@ bool dock_config_save(const dock_config_t *cfg)
 	char tmp_path[544];
 	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
 
-	char content[2048];
+	char content[8192];
 	int len = dock_config_format(cfg, content, sizeof(content));
 	if (len <= 0) return false;
 

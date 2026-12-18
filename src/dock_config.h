@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DOCK_MAX_PINNED 8
+#define DOCK_MAX_PINNED 64
 
 typedef struct dock_config {
 	bool dock_hidden;

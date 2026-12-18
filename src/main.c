@@ -19,7 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define CURVE_SHELL_VERSION "0.2.5"
+#define CURVE_SHELL_VERSION "0.2.6"
 
 static void usage(FILE *out)
 {
@@ -110,7 +110,7 @@ static bool render_dock_png(shell_state_t *st, const ui_fonts_t *fonts,
 	st->dock_expanded = expanded;
 	st->dock_hidden = false;
 	if (!st->dock_ctx_open)
-		st->dock_hover_idx = expanded ? 0 : -1;
+		st->dock_hover_idx = expanded ? dock_item_for_slot(st, 0) : -1;
 	int sz = expanded ? DOCK_EXPANDED_SIZE : DOCK_COLLAPSED_SIZE;
 	int pad = expanded ? 28 : 90;
 	int bw = sz + pad, bh = sz + pad;
@@ -232,12 +232,13 @@ static bool render_x11_shaped_dock_proof(shell_state_t *st, const ui_fonts_t *fo
 			free(dp);
 		}
 
-		/* Right panel: X11 expanded 220px radial fan blended over _XROOTPMAP_ID */
+		/* Right panel: X11 expanded fixed 152px revolver radial fan blended over _XROOTPMAP_ID */
 		ui_draw_text(&s, fonts->sans_bold, 248, 24, 0xFFF5ECEEu, "X11 Shaped Radial Dock");
 		{
 			st->dock_expanded = true;
 			st->dock_ctx_open = false;
-			st->dock_hover_idx = 1;
+			st->dock_scroll = 0;
+			st->dock_hover_idx = dock_item_for_slot(st, 1);
 			int sz = DOCK_EXPANDED_SIZE;
 			uint32_t *dp = calloc((size_t)sz * (size_t)sz, sizeof(uint32_t));
 			ui_surface_t ds;
@@ -479,10 +480,41 @@ static int run_render_proofs(const char *dir)
 	snprintf(path, sizeof(path), "%s/dock-dot-top.png", dir);
 	ok &= render_dock_dot_proof(&st, &fonts, 1280.0f, 0.0f, "Cursor Top-Right", path);
 
+	/* Wave 34 Fixed-Size Revolver-Magazine Scrollable Radial Dock Proofs */
+	dock_config_defaults(&st.dock_cfg);
+	st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+	st.dock_scroll = 0;
+	st.dock_orbit = 0.0f;
+	st.dock_ctx_open = false;
+	snprintf(path, sizeof(path), "%s/revolver-dock-5pins.png", dir);
+	ok &= render_dock_png(&st, &fonts, true, path);
+
+	/* 14 pinned apps at pos 0 and rotated by +3: strictly identical 164x164 (R=152px) fan! */
+	{
+		static const char *EXTRA_PINS[9] = {
+			"htop", "wallpaper", "calendar", "notifications",
+			"app-menu", "palette", "netui", "bttui", "mpv"
+		};
+		for (int i = 0; i < 9; i++)
+			dock_config_pin(&st.dock_cfg, EXTRA_PINS[i]);
+		st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+		st.dock_scroll = 0;
+		st.dock_orbit = 0.0f;
+		snprintf(path, sizeof(path), "%s/revolver-dock-14pins-pos0.png", dir);
+		ok &= render_dock_png(&st, &fonts, true, path);
+
+		st.dock_expanded = true;
+		dock_pointer_scroll(&st, 3);
+		snprintf(path, sizeof(path), "%s/revolver-dock-14pins-rotated3.png", dir);
+		ok &= render_dock_png(&st, &fonts, true, path);
+	}
+
 	/* Custom pinned dock (6 apps + compact right-click Matte-Dark context menu) */
 	dock_config_defaults(&st.dock_cfg);
 	dock_config_pin(&st.dock_cfg, "htop");
 	st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+	st.dock_scroll = 0;
+	st.dock_orbit = 0.0f;
 	st.dock_ctx_open = true;
 	st.dock_ctx_item_idx = 2;
 	st.dock_ctx_x = 12;
@@ -515,7 +547,7 @@ static int run_render_proofs(const char *dir)
 			ui_fill_rect(&s, 0, 0, W, 38, 0xFF181416u);
 			ui_fill_rect(&s, 0, 37, W, 1, 0xFF32282Bu);
 			ui_draw_glyph_centered(&s, fonts.icon, 24.0f, 19.0f, 0xFFEA8383u, PB_CURVE_LINUX);
-			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.5 Visual Proof (Quarter-Circle Dock + Custom Pins + Hide Toggle)");
+			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.6 Visual Proof (Fixed-Size Revolver Radial Dock + Custom Pins + Hide Toggle)");
 
 			st.active_view = VIEW_APP_MENU;
 			view_card_rect(&st, W, H, NULL, NULL, NULL, NULL);

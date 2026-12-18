@@ -429,10 +429,10 @@ static void test_dock_click_outside_orbs_collapses(void)
 	                    DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE, 1u, true);
 	assert(st.dock_expanded == true);
 
-	/* 4. Click empty fan background between inner hub and orbital ring (r ~ 105px at 135 deg) -> collapses! */
-	assert(!dock_hit_orb(&st, DOCK_EXPANDED_SIZE - 75, DOCK_EXPANDED_SIZE - 75,
+	/* 4. Click empty fan background between inner hub (R=48) and orbital ring (r=104) at 135 deg -> collapses! */
+	assert(!dock_hit_orb(&st, DOCK_EXPANDED_SIZE - 50, DOCK_EXPANDED_SIZE - 50,
 	                     DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, NULL));
-	dock_pointer_button(&st, DOCK_EXPANDED_SIZE - 75, DOCK_EXPANDED_SIZE - 75,
+	dock_pointer_button(&st, DOCK_EXPANDED_SIZE - 50, DOCK_EXPANDED_SIZE - 50,
 	                    DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
 	assert(st.dock_expanded == false);
 
@@ -447,17 +447,19 @@ static void test_dock_click_outside_orbs_collapses(void)
 	assert(st.dock_expanded == false);
 	assert(strncmp(reply, "OK collapsed", 12) == 0);
 
-	/* 6. Clicking an internal-view orb (slot 4 in default 5-item dock = "settings") opens Quick Settings AND collapses dock */
+	/* 6. Rotate default 5-item revolver by +1 so "settings" (idx 4) sits in visible slot 3 (101 deg -> 144, 62),
+	 *    click it -> opens Quick Settings AND collapses dock! */
 	st.dock_expanded = true;
+	dock_pointer_scroll(&st, 1);
+	assert(dock_item_for_slot(&st, 3) == 4);
 	int hit_slot = -1;
-	/* For 5 items: slot 4 is at angle 99 deg, r=176 -> x = 232 + 176*cos(99) = 204, y = 232 - 176*sin(99) = 58 */
-	assert(dock_hit_orb(&st, 204, 58, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, &hit_slot));
-	assert(hit_slot == 4);
-	dock_pointer_button(&st, 204, 58, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	assert(dock_hit_orb(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, &hit_slot));
+	assert(hit_slot == 3);
+	dock_pointer_button(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
 	assert(st.dock_expanded == false);
 	assert(st.want_open_view == VIEW_QUICK_SETTINGS);
 
-	/* 7. Moving pointer outside >234px radius collapses dock */
+	/* 7. Moving pointer outside >166px radius collapses dock */
 	st.dock_expanded = true;
 	dock_pointer_move(&st, -20, -20, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE);
 	assert(st.dock_expanded == false);
@@ -842,13 +844,35 @@ static void test_dock_config_parse_save_pin_unpin_reorder_hide(void)
 	assert(strcmp(cfg.pinned[3], "ee") == 0);
 	assert(strcmp(cfg.pinned[4], "settings") == 0);
 
-	/* 2. Pin up to DOCK_MAX_PINNED (8), reject duplicates and 9th */
+	/* 2. Pin 15+ apps cleanly (up to DOCK_MAX_PINNED = 64), reject duplicates and 65th */
+	assert(DOCK_MAX_PINNED == 64);
 	assert(dock_config_pin(&cfg, "foot") == false);
 	assert(dock_config_pin(&cfg, "htop") == true);
 	assert(dock_config_pin(&cfg, "wallpaper") == true);
 	assert(dock_config_pin(&cfg, "netui") == true);
 	assert(cfg.pinned_count == 8);
-	assert(dock_config_pin(&cfg, "bttui") == false);
+	for (int i = 8; i < DOCK_MAX_PINNED; i++) {
+		char appid[32];
+		snprintf(appid, sizeof(appid), "custom-app-%02d", i);
+		assert(dock_config_pin(&cfg, appid) == true);
+	}
+	assert(cfg.pinned_count == DOCK_MAX_PINNED);
+	assert(dock_config_pin(&cfg, "overflow-app-65") == false);
+
+	/* Save & reload all 64 pinned apps without buffer truncation */
+	assert(dock_config_save(&cfg) == true);
+	dock_config_t reloaded64;
+	assert(dock_config_load(&reloaded64) == true);
+	assert(reloaded64.pinned_count == DOCK_MAX_PINNED);
+	assert(strcmp(reloaded64.pinned[63], "custom-app-63") == 0);
+
+	/* Trim back to 8 for reorder/unpin check */
+	for (int i = DOCK_MAX_PINNED - 1; i >= 8; i--) {
+		char appid[32];
+		snprintf(appid, sizeof(appid), "custom-app-%02d", i);
+		assert(dock_config_unpin(&cfg, appid) == true);
+	}
+	assert(cfg.pinned_count == 8);
 
 	/* 3. Reorder Move Left / Move Right and Unpin */
 	assert(dock_config_move(&cfg, 0, -1) == false);
@@ -1009,9 +1033,12 @@ static void test_app_menu_pin_and_dock_context_menu(void)
 	/* Expanded dock right-click context menu: Move Left, Move Right, Unpin, Hide Dock */
 	dock_config_defaults(&st.dock_cfg);
 	st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+	st.dock_scroll = 0;
 	st.dock_expanded = true;
-	/* Slot 4 in 5-item dock ("settings") is at (204, 58) */
-	dock_pointer_button(&st, 204, 58, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
+	/* Rotate by +1 so "settings" (idx 4) is in visible slot 3 (101 deg -> x=144, y=62) */
+	dock_pointer_scroll(&st, 1);
+	assert(dock_item_for_slot(&st, 3) == 4);
+	dock_pointer_button(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
 	assert(st.dock_ctx_open == true);
 	assert(st.dock_ctx_item_idx == 4);
 
@@ -1023,19 +1050,22 @@ static void test_app_menu_pin_and_dock_context_menu(void)
 	assert(st.dock_ctx_open == false);
 	assert(strcmp(st.dock_cfg.pinned[3], "settings") == 0);
 
-	/* Re-open context menu on slot 4 (now "ee") and click row 2 ("Unpin from Dock") */
-	dock_pointer_button(&st, 204, 58, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
+	/* Re-open context menu on slot 3 (still idx 4, now "ee") and click row 2 ("Unpin from Dock") */
+	dock_pointer_button(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
 	assert(st.dock_ctx_open == true);
+	assert(st.dock_ctx_item_idx == 4);
 	int row2_y = st.dock_ctx_y + 68;
 	assert(dock_ctx_hit_row(&st, st.dock_ctx_x + 20, row2_y) == 2);
 	dock_pointer_button(&st, st.dock_ctx_x + 20, row2_y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
 	assert(st.dock_item_count == 4);
+	assert(st.dock_scroll == 0); /* normalized cleanly when count drops to <= DOCK_VISIBLE_SLOTS */
 	assert(!dock_config_is_pinned(&st.dock_cfg, "ee"));
 
-	/* Re-open context menu on slot 3 (now "settings" at 102 deg -> x=195, y=60) and click row 3 ("Hide Dock") */
+	/* Re-open context menu on slot 3 (now "settings" at 101 deg -> x=144, y=62) and click row 3 ("Hide Dock") */
 	int hit = -1;
-	assert(dock_hit_orb(&st, 195, 60, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, &hit));
-	dock_pointer_button(&st, 195, 60, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
+	assert(dock_hit_orb(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, &hit));
+	assert(hit == 3);
+	dock_pointer_button(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
 	assert(st.dock_ctx_open == true);
 	int row3_y = st.dock_ctx_y + 100;
 	assert(dock_ctx_hit_row(&st, st.dock_ctx_x + 20, row3_y) == 3);
@@ -1061,6 +1091,158 @@ static void test_app_menu_pin_and_dock_context_menu(void)
 	printf("PASS: test_app_menu_pin_and_dock_context_menu\n");
 }
 
+static void test_dock_revolver_fixed_size_and_cyclic_scroll(void)
+{
+	char tmpdir[] = "/tmp/curve-shell-rev-XXXXXX";
+	assert(mkdtemp(tmpdir) != NULL);
+	char conf[300];
+	snprintf(conf, sizeof(conf), "%s/dock.conf", tmpdir);
+	setenv("CURVE_DOCK_CONF", conf, 1);
+
+	shell_state_t st;
+	shell_state_init(&st);
+	memset(&st.apps, 0, sizeof(st.apps));
+	desktop_apps_add_fallbacks(&st.apps);
+
+	/* (a) Verify pinning 20 apps succeeds and persists cleanly to dock.conf */
+	dock_config_defaults(&st.dock_cfg);
+	for (int i = 5; i < 20; i++) {
+		char id[32];
+		snprintf(id, sizeof(id), "app-%02d", i);
+		assert(dock_config_pin(&st.dock_cfg, id) == true);
+	}
+	assert(st.dock_cfg.pinned_count == 20);
+	assert(dock_config_save(&st.dock_cfg) == true);
+	dock_reload_config(&st);
+	assert(st.dock_item_count == 20);
+
+	/* (b) Verify expanded dock surface width/height and fan/orbit/orb radii are
+	 *     100% IDENTICAL across 3, 5, 10, and 20 pinned apps! */
+	const int counts[4] = { 3, 5, 10, 20 };
+	float ref_ox[DOCK_VISIBLE_SLOTS] = { 0 };
+	float ref_oy[DOCK_VISIBLE_SLOTS] = { 0 };
+	for (int c = 0; c < 4; c++) {
+		memset(&st.dock_cfg, 0, sizeof(st.dock_cfg));
+		for (int i = 0; i < counts[c]; i++) {
+			char id[32];
+			if (i == 0) snprintf(id, sizeof(id), "foot");
+			else if (i == 1) snprintf(id, sizeof(id), "firefox");
+			else if (i == 2) snprintf(id, sizeof(id), "thunar");
+			else if (i == 3) snprintf(id, sizeof(id), "ee");
+			else if (i == 4) snprintf(id, sizeof(id), "settings");
+			else snprintf(id, sizeof(id), "pin-%02d", i);
+			assert(dock_config_pin(&st.dock_cfg, id));
+		}
+		st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps,
+		                                        st.dock_items, DOCK_MAX_PINNED);
+		assert(st.dock_item_count == counts[c]);
+
+		int gw = 0, gh = 0;
+		float fan_r = 0.0f, orbit_r = 0.0f;
+		dock_expanded_geometry(&st, &gw, &gh, &fan_r, &orbit_r);
+		assert(gw == 164 && gh == 164);
+		assert(fabsf(fan_r - 152.0f) < 0.001f);
+		assert(fabsf(orbit_r - 104.0f) < 0.001f);
+
+		int vis = dock_visible_count(&st);
+		assert(vis == (counts[c] < DOCK_VISIBLE_SLOTS ? counts[c] : DOCK_VISIBLE_SLOTS));
+		for (int s = 0; s < vis; s++) {
+			float ox = 0.0f, oy = 0.0f, orb_r = 0.0f;
+			dock_orb_position(&st, s, gw, gh, &ox, &oy, &orb_r);
+			assert(fabsf(orb_r - DOCK_ORB_RADIUS) < 0.001f);
+			if (counts[c] == 5) {
+				ref_ox[s] = ox;
+				ref_oy[s] = oy;
+			} else if (counts[c] > 5) {
+				/* Exact same orb chamber coordinates for 5, 10, and 20 pinned apps! */
+				assert(fabsf(ox - ref_ox[s]) < 0.001f);
+				assert(fabsf(oy - ref_oy[s]) < 0.001f);
+			}
+		}
+	}
+
+	/* (c) Revolver-magazine cyclic scroll forward/backward, keyboard arrows,
+	 *     hover update, click launch, and right-click context menu on rotated items! */
+	st.dock_hidden = false;
+	st.dock_expanded = true;
+	st.dock_scroll = 0;
+	assert(st.dock_item_count == 20);
+	assert(dock_item_for_slot(&st, 0) == 0);
+	assert(dock_item_for_slot(&st, 3) == 3);
+
+	/* Scroll backward from 0 wraps cleanly to 19 (cyclic revolver magazine) */
+	dock_pointer_scroll(&st, -1);
+	assert(st.dock_scroll == 19);
+	assert(dock_item_for_slot(&st, 0) == 19);
+	assert(dock_item_for_slot(&st, 1) == 0);
+	assert(dock_item_for_slot(&st, 2) == 1);
+	assert(dock_item_for_slot(&st, 3) == 2);
+
+	/* Scroll forward by 5 wraps cleanly: (19 + 5) % 20 == 4 ("settings" in slot 0!) */
+	dock_pointer_scroll(&st, 5);
+	assert(st.dock_scroll == 4);
+	assert(dock_item_for_slot(&st, 0) == 4);
+	assert(strcmp(st.dock_items[dock_item_for_slot(&st, 0)].id, "settings") == 0);
+
+	/* Hover slot 0 -> dock_hover_idx resolves to 4 ("settings"), then keyboard Right rotates to 5 */
+	float s0x = 0.0f, s0y = 0.0f;
+	dock_orb_position(&st, 0, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, &s0x, &s0y, NULL);
+	dock_pointer_move(&st, (int)s0x, (int)s0y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE);
+	assert(st.dock_hover_idx == 4);
+	assert(dock_key_event(&st, XKB_KEY_Right) == true);
+	assert(st.dock_scroll == 5);
+	assert(st.dock_hover_idx == 5); /* stationary cursor hover updated to rotated item! */
+	assert(dock_key_event(&st, XKB_KEY_Left) == true);
+	assert(st.dock_scroll == 4);
+	assert(st.dock_hover_idx == 4);
+
+	/* Right-click slot 1 (rotated item idx = 5 = "pin-05") -> Move Right swaps idx 5 & 6 */
+	float s1x = 0.0f, s1y = 0.0f;
+	dock_orb_position(&st, 1, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, &s1x, &s1y, NULL);
+	dock_pointer_button(&st, (int)s1x, (int)s1y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
+	assert(st.dock_ctx_open == true);
+	assert(st.dock_ctx_item_idx == 5);
+	int r1_x = st.dock_ctx_x + 20;
+	int r1_y = st.dock_ctx_y + 42; /* row 1 = Move Right */
+	assert(dock_ctx_hit_row(&st, r1_x, r1_y) == 1);
+	dock_pointer_button(&st, r1_x, r1_y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	assert(st.dock_ctx_open == false);
+	assert(strcmp(st.dock_cfg.pinned[5], "pin-06") == 0);
+	assert(strcmp(st.dock_cfg.pinned[6], "pin-05") == 0);
+
+	/* Right-click slot 1 again (now idx 5 = "pin-06") -> Unpin removes exact rotated item */
+	dock_pointer_button(&st, (int)s1x, (int)s1y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
+	assert(st.dock_ctx_open == true);
+	assert(st.dock_ctx_item_idx == 5);
+	int r2_y = st.dock_ctx_y + 68; /* row 2 = Unpin from Dock */
+	assert(dock_ctx_hit_row(&st, st.dock_ctx_x + 20, r2_y) == 2);
+	dock_pointer_button(&st, st.dock_ctx_x + 20, r2_y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	assert(st.dock_item_count == 19);
+	assert(!dock_config_is_pinned(&st.dock_cfg, "pin-06"));
+	assert(dock_config_is_pinned(&st.dock_cfg, "pin-05"));
+
+	/* Left-click slot 0 (still idx 4 = "settings") -> opens Quick Settings and collapses */
+	st.want_open_view = VIEW_NONE;
+	dock_pointer_button(&st, (int)s0x, (int)s0y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	assert(st.want_open_view == VIEW_QUICK_SETTINGS);
+	assert(st.dock_expanded == false);
+
+	/* Unpinning when dock_scroll == last index wraps cleanly modulo new count */
+	st.dock_expanded = true;
+	st.dock_scroll = st.dock_item_count - 1;
+	char reply[256];
+	bool quit = false;
+	shell_handle_ipc_command(&st, "dock-unpin pin-19\n", reply, sizeof(reply), &quit);
+	assert(st.dock_item_count == 18);
+	assert(st.dock_scroll >= 0 && st.dock_scroll < st.dock_item_count);
+
+	shell_state_fini(&st);
+	unsetenv("CURVE_DOCK_CONF");
+	unlink(conf);
+	rmdir(tmpdir);
+	printf("PASS: test_dock_revolver_fixed_size_and_cyclic_scroll\n");
+}
+
 int main(void)
 {
 	test_calendar_math();
@@ -1078,6 +1260,7 @@ int main(void)
 	test_dock_config_parse_save_pin_unpin_reorder_hide();
 	test_dock_dot_tracking_math_and_idle_redraw();
 	test_app_menu_pin_and_dock_context_menu();
-	printf("ALL CURVE-SHELL 0.2.5 UNIT TESTS PASSED\n");
+	test_dock_revolver_fixed_size_and_cyclic_scroll();
+	printf("ALL CURVE-SHELL 0.2.6 UNIT TESTS PASSED\n");
 	return 0;
 }

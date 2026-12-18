@@ -110,13 +110,13 @@ switching via
 .Xr curvewm-ctl 1 .
 .It Fl -dock
 Run only the bottom-right Quadrant-2 quarter-circle corner dock with subtle
-cursor-tracking coral dot and expandable pinned-app arc.
+cursor-tracking coral dot and fixed-size scrollable revolver-magazine radial fan.
 .It Fl -dock-pin Ar app
 Pin
 .Ar app
 to
 .Pa ~/.config/curve/dock.conf
-.Pq up to 8 pinned apps
+.Pq up to 64 pinned apps, rotated cyclically via mouse wheel or arrow keys
 and notify the running daemon to refresh the dock immediately.
 .It Fl -dock-unpin Ar app
 Remove

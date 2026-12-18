@@ -66,6 +66,7 @@ typedef struct wl_ctx {
 	struct wl_compositor *compositor;
 	struct wl_shm *shm;
 	struct zwlr_layer_shell_v1 *layer_shell;
+	uint32_t layer_shell_ver;
 	struct wl_seat *seat;
 	uint32_t seat_reg_name;
 	struct wl_pointer *pointer;
@@ -425,6 +426,8 @@ static void dock_destroy_wl(wl_ctx_t *ctx)
 {
 	if (ctx->ptr_surface == ctx->dock_surface)
 		ctx->ptr_surface = NULL;
+	if (ctx->kb_surface == ctx->dock_surface)
+		ctx->kb_surface = NULL;
 	if (ctx->dock_layer) {
 		zwlr_layer_surface_v1_destroy(ctx->dock_layer);
 		ctx->dock_layer = NULL;
@@ -504,6 +507,13 @@ static void dock_render_wl(wl_ctx_t *ctx)
 	int target = ctx->st->dock_expanded ? DOCK_EXPANDED_SIZE : DOCK_COLLAPSED_SIZE;
 	if (ctx->dock_w != target || ctx->dock_h != target) {
 		ctx->dock_region_mode = 0;
+		if (ctx->layer_shell_ver >= 4) {
+			zwlr_layer_surface_v1_set_keyboard_interactivity(
+				ctx->dock_layer,
+				ctx->st->dock_expanded
+					? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+					: ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+		}
 		zwlr_layer_surface_v1_set_size(ctx->dock_layer, (uint32_t)target, (uint32_t)target);
 		wl_surface_commit(ctx->dock_surface);
 		return;
@@ -718,12 +728,16 @@ static void on_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time,
 {
 	(void)ptr; (void)time;
 	wl_ctx_t *ctx = data;
-	if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+	if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL &&
+	    axis != WL_POINTER_AXIS_HORIZONTAL_SCROLL)
+		return;
 	double v = wl_fixed_to_double(value);
 	int step = v > 0.0 ? 1 : (v < 0.0 ? -1 : 0);
+	if (step == 0) return;
 	if (ctx->ptr_surface == ctx->dock_surface) {
 		dock_pointer_scroll(ctx->st, step);
-	} else if (ctx->ptr_surface == ctx->pop_surface) {
+	} else if (ctx->ptr_surface == ctx->pop_surface &&
+	           axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
 		view_pointer_scroll(ctx->st, step);
 	}
 }
@@ -855,6 +869,10 @@ static void on_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
 	                                 mod_alt, mod_ctrl, mod_shift, false, false)) {
 		return;
 	}
+	if (ctx->st->active_view == VIEW_NONE && ctx->st->dock_expanded) {
+		dock_key_event(ctx->st, (uint32_t)sym);
+		return;
+	}
 	char utf8[16] = "";
 	xkb_state_key_get_utf8(ctx->xkb_state, kc, utf8, sizeof(utf8));
 	view_key_event(ctx->st, (uint32_t)sym, utf8);
@@ -922,7 +940,9 @@ static void on_reg_global(void *data, struct wl_registry *reg, uint32_t name,
 	} else if (strcmp(iface, wl_shm_interface.name) == 0) {
 		ctx->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
 	} else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
-		ctx->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1);
+		uint32_t v = version < 4 ? version : 4;
+		ctx->layer_shell_ver = v;
+		ctx->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, v);
 	} else if (strcmp(iface, wl_seat_interface.name) == 0 && !ctx->seat) {
 		ctx->seat_reg_name = name;
 		ctx->seat = wl_registry_bind(reg, name, &wl_seat_interface,
@@ -1116,7 +1136,7 @@ static void accept_ipc_client(wl_ctx_t *ctx)
 	ssize_t n = read(cfd, buf, sizeof(buf) - 1);
 	if (n > 0) {
 		buf[n] = '\0';
-		char reply[128] = "";
+		char reply[2048] = "";
 		bool should_quit = false;
 		shell_handle_ipc_command(ctx->st, buf, reply, sizeof(reply), &should_quit);
 		if (reply[0]) {
