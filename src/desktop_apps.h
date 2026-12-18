@@ -14,6 +14,7 @@ typedef struct desktop_app {
 	char comment[96];     /* short description */
 	char exec_cmd[256];   /* cleaned shell command */
 	char categories[128];
+	char icon_name[64];   /* .desktop Icon= name (for Frost/hicolor resolution) */
 	uint32_t glyph;       /* Pebble codepoint */
 	bool terminal;
 } desktop_app_t;

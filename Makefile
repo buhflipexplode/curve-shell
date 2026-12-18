@@ -18,7 +18,7 @@ GEN_FILES = xdg-shell-client-protocol.h xdg-shell-protocol.c \
 	wlr-layer-shell-unstable-v1-client-protocol.h \
 	wlr-layer-shell-unstable-v1-protocol.c
 
-CORE_SRCS = src/theme.c src/ui_draw.c src/ipc.c src/desktop_apps.c src/wallpapers.c \
+CORE_SRCS = src/theme.c src/ui_draw.c src/ipc.c src/desktop_apps.c src/dock_config.c src/wallpapers.c \
 	src/audio.c src/notif.c src/notif_dbus.c src/view_audio.c src/view_notif.c src/views.c
 BACKEND_SRCS = src/backend_wayland.c src/backend_x11.c src/main.c
 PROTO_SRCS = xdg-shell-protocol.c wlr-layer-shell-unstable-v1-protocol.c

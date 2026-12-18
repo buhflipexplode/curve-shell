@@ -4,6 +4,7 @@
 
 #include "audio.h"
 #include "desktop_apps.h"
+#include "dock_config.h"
 #include "ipc.h"
 #include "notif.h"
 #include "notif_dbus.h"
@@ -24,15 +25,8 @@ typedef enum shell_view {
 	VIEW_NOTIFICATIONS,
 } shell_view_t;
 
-typedef struct dock_item {
-	const char *id;
-	const char *label;
-	const char *cmd;      /* NULL for internal shell view trigger */
-	uint32_t glyph;
-	shell_view_t open_view;
-} dock_item_t;
-
-#define DOCK_ITEM_COUNT 9
+/* Legacy compatibility constant */
+#define DOCK_ITEM_COUNT DOCK_MAX_PINNED
 
 typedef struct shell_state {
 	shell_view_t active_view;
@@ -105,12 +99,32 @@ typedef struct shell_state {
 	shell_view_t last_outside_dismiss_view;
 
 	/* Radial Corner Dock state */
+	dock_config_t dock_cfg;
+	dock_resolved_item_t dock_items[DOCK_MAX_PINNED];
+	int dock_item_count;
+	bool dock_hidden;
 	bool dock_expanded;
-	bool dock_rearm_leave; /* wait for pointer to leave 28px corner after click-to-collapse */
-	int dock_hover_idx;  /* -1 or 0..DOCK_ITEM_COUNT-1 */
-	float dock_orbit;    /* rotational index offset, rotated by mouse wheel */
+	bool dock_rearm_leave; /* wait for pointer to leave corner after click-to-collapse */
+	int dock_hover_idx;    /* -1 or 0..dock_item_count-1 */
+	float dock_orbit;      /* legacy/unused when all pinned items fit on arc */
 	int dock_ptr_x;
 	int dock_ptr_y;
+
+	/* Subtle cursor-tracking coral dot inside collapsed quarter-circle */
+	float dock_dot_dx;
+	float dock_dot_dy;
+	float dock_dot_target_dx;
+	float dock_dot_target_dy;
+	float dock_dot_drawn_dx;
+	float dock_dot_drawn_dy;
+	bool  dock_dot_has_drawn;
+
+	/* Expanded radial dock right-click context menu */
+	bool dock_ctx_open;
+	int  dock_ctx_item_idx; /* index in dock_items[] */
+	int  dock_ctx_x;
+	int  dock_ctx_y;
+	int  dock_ctx_hover;    /* -1 or 0..3 */
 
 	/* Output request flags from view actions */
 	bool want_dismiss;
@@ -161,10 +175,33 @@ void view_pointer_scroll(shell_state_t *st, int delta_steps);
 void view_key_event(shell_state_t *st, uint32_t keysym, const char *utf8);
 
 /* Radial Corner Dock rendering & input
- * Collapsed: 30x30 corner box containing complete 20px mini-hub circle + #EA8383 dot (5px margin).
- * Expanded:  164x164 box containing 152px Quadrant-2 radial fan. */
-#define DOCK_COLLAPSED_SIZE  30
-#define DOCK_EXPANDED_SIZE  164
+ * Collapsed: 50x50 flush bottom-right quarter-circle (R=48px) with cursor-tracking #EA8383 dot.
+ * Expanded:  232x232 box containing 220px Quadrant-2 radial fan supporting up to 8 pinned apps
+ *            plus compact right-click Matte-Dark context menu. */
+#define DOCK_COLLAPSED_SIZE    50
+#define DOCK_COLLAPSED_RADIUS  48.0f
+#define DOCK_DOT_RADIUS         4.5f
+#define DOCK_DOT_REST_OFFSET   20.2f
+#define DOCK_DOT_MAX_SHIFT      6.0f
+#define DOCK_DOT_REDRAW_EPS     0.25f
+#define DOCK_EXPANDED_SIZE    232
+#define DOCK_EXPANDED_RADIUS  220.0f
+#define DOCK_ORBIT_RADIUS     176.0f
+#define DOCK_CTX_W            142
+#define DOCK_CTX_H            118
+
+void dock_reload_config(shell_state_t *st);
+void dock_set_hidden(shell_state_t *st, bool hidden);
+void dock_compute_dot_target(float cursor_x, float cursor_y,
+                             float out_x, float out_y,
+                             float out_w, float out_h,
+                             float *out_dx, float *out_dy);
+void dock_update_cursor_global(shell_state_t *st, float cursor_x, float cursor_y,
+                               float out_x, float out_y, float out_w, float out_h);
+bool dock_dot_step(shell_state_t *st, float alpha);
+void dock_mark_dot_drawn(shell_state_t *st);
+bool dock_point_in_ctx_menu(const shell_state_t *st, int x, int y);
+int  dock_ctx_hit_row(const shell_state_t *st, int x, int y);
 
 void dock_render(const shell_state_t *st, ui_surface_t *s, const ui_fonts_t *fonts);
 bool dock_hit_orb(const shell_state_t *st, int x, int y, int buf_w, int buf_h, int *out_slot);

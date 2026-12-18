@@ -20,9 +20,11 @@
 #define PB_WIN_MAXIMIZE       0xE030
 #define PB_WIN_RESTORE        0xE031
 #define PB_WIN_FULLSCREEN     0xE032
+#define PB_WIN_PIN            0xE033
 #define PB_WIN_FLOATING       0xE034
 #define PB_LAYOUT_GRID        0xE038
 #define PB_LAYOUT_MASTER      0xE03A
+#define PB_LAYOUT_OVERVIEW    0xE03C
 #define PB_DISPLAY_SINGLE     0xE03D
 #define PB_DISPLAY_DUAL       0xE03E
 
@@ -67,13 +69,19 @@
 #define PB_TRASH              0xE0E5
 #define PB_SCREENSHOT         0xE0ED
 #define PB_COLOR_PICKER       0xE0EF
+#define PB_BOOKMARK           0xE0F2
+#define PB_PIN                0xE0F3
 
 #define PB_CHEVRON_UP         0xE100
 #define PB_CHEVRON_DOWN       0xE101
 #define PB_CHEVRON_LEFT       0xE102
 #define PB_CHEVRON_RIGHT      0xE103
+#define PB_PLUS               0xE10B
+#define PB_MINUS              0xE10C
 #define PB_CHECK              0xE10D
 #define PB_REFRESH            0xE114
+#define PB_EYE                0xE116
+#define PB_EYE_OFF            0xE117
 #define PB_SHIELD             0xE11B
 
 #define PB_APP_TERMINAL       0xE130
@@ -81,7 +89,16 @@
 #define PB_APP_FILES          0xE132
 #define PB_APP_CODE           0xE133
 #define PB_APP_TEXT           0xE134
+#define PB_APP_MAIL           0xE135
+#define PB_APP_CHAT           0xE136
+#define PB_APP_VIDEO          0xE137
 #define PB_APP_IMAGE          0xE138
+#define PB_APP_STORE          0xE139
+#define PB_APP_CONTAINER      0xE13C
+#define PB_APP_GRAPHICS       0xE13E
+#define PB_APP_MULTIMEDIA     0xE13F
+#define PB_APP_OFFICE         0xE140
+#define PB_APP_UTILITIES      0xE141
 #define PB_MIC_LOW            0xE146
 #define PB_MIC_MED            0xE147
 #define PB_MIC_HIGH           0xE148

@@ -38,7 +38,8 @@ static bool ci_contains(const char *hay, const char *needle)
 uint32_t desktop_app_pick_glyph(const char *name, const char *icon, const char *cats)
 {
 	if (ci_contains(name, "terminal") || ci_contains(name, "foot") ||
-	    ci_contains(name, "st") || ci_contains(icon, "terminal") ||
+	    ci_contains(name, "alacritty") || ci_contains(name, "kitty") ||
+	    (name && strcasecmp(name, "st") == 0) || ci_contains(icon, "terminal") ||
 	    ci_contains(cats, "TerminalEmulator"))
 		return PB_APP_TERMINAL;
 	if (ci_contains(name, "firefox") || ci_contains(name, "browser") ||
@@ -56,22 +57,49 @@ uint32_t desktop_app_pick_glyph(const char *name, const char *icon, const char *
 	if (ci_contains(name, "monitor") || ci_contains(name, "htop") ||
 	    ci_contains(name, "btop") || ci_contains(cats, "Monitor"))
 		return PB_ACTIVITY;
+	if (ci_contains(name, "discord") || ci_contains(name, "telegram") ||
+	    ci_contains(name, "chat") || ci_contains(name, "slack") ||
+	    ci_contains(cats, "InstantMessaging"))
+		return PB_APP_CHAT;
+	if (ci_contains(name, "spotify") || ci_contains(name, "music") ||
+	    ci_contains(cats, "Music"))
+		return PB_MUSIC;
+	if (ci_contains(name, "obs") || ci_contains(name, "video") ||
+	    ci_contains(name, "mpv") || ci_contains(name, "vlc") ||
+	    ci_contains(cats, "Video"))
+		return PB_APP_VIDEO;
+	if (ci_contains(name, "steam") || ci_contains(name, "game") ||
+	    ci_contains(cats, "Game"))
+		return PB_APP_STORE;
+	if (ci_contains(name, "qemu") || ci_contains(name, "docker") ||
+	    ci_contains(name, "podman") || ci_contains(name, "virt"))
+		return PB_APP_CONTAINER;
+	if (ci_contains(name, "mail") || ci_contains(name, "thunderbird") ||
+	    ci_contains(cats, "Email"))
+		return PB_APP_MAIL;
 	if (ci_contains(name, "code") || ci_contains(name, "vim") ||
 	    ci_contains(name, "neovim") || ci_contains(cats, "Development"))
 		return PB_APP_CODE;
-	if (ci_contains(name, "edit") || ci_contains(name, "note") ||
-	    ci_contains(name, "text") || ci_contains(cats, "TextEditor"))
+	if (ci_contains(name, "easy") || ci_contains(name, "edit") ||
+	    ci_contains(name, "note") || ci_contains(name, "text") ||
+	    (name && strcasecmp(name, "ee") == 0) || ci_contains(cats, "TextEditor"))
 		return PB_APP_TEXT;
-	if (ci_contains(name, "music") || ci_contains(name, "audio") ||
-	    ci_contains(name, "mpv") || ci_contains(cats, "AudioVideo"))
-		return PB_MUSIC;
+	if (ci_contains(name, "audio") || ci_contains(cats, "AudioVideo"))
+		return PB_APP_MULTIMEDIA;
 	if (ci_contains(name, "wallpaper") || ci_contains(name, "background") ||
-	    ci_contains(icon, "wallpaper") || ci_contains(icon, "image"))
+	    ci_contains(icon, "wallpaper") || ci_contains(icon, "image") ||
+	    ci_contains(name, "feh") || ci_contains(name, "imv"))
 		return PB_APP_IMAGE;
+	if (ci_contains(name, "gimp") || ci_contains(cats, "Graphics"))
+		return PB_APP_GRAPHICS;
+	if (ci_contains(name, "office") || ci_contains(cats, "Office"))
+		return PB_APP_OFFICE;
 	if (ci_contains(name, "logout") || ci_contains(name, "power"))
 		return PB_POWER;
 	if (ci_contains(name, "setting") || ci_contains(cats, "Settings"))
 		return PB_SETTINGS;
+	if (ci_contains(cats, "Utility"))
+		return PB_APP_UTILITIES;
 	return PB_APP_GRID;
 }
 
@@ -183,6 +211,7 @@ static bool parse_desktop_file(const char *path, const char *id, desktop_app_t *
 		safe_copy(app->comment, sizeof(app->comment),
 		          generic[0] ? generic : "Application");
 	}
+	safe_copy(app->icon_name, sizeof(app->icon_name), icon);
 	app->glyph = desktop_app_pick_glyph(app->name, icon, app->categories);
 	return true;
 }
@@ -243,9 +272,11 @@ void desktop_apps_add_fallbacks(desktop_app_list_t *list)
 		{ "foot", "Terminal", "Wayland terminal", "foot", "System;TerminalEmulator;", PB_APP_TERMINAL },
 		{ "firefox", "Firefox", "Web browser", "firefox", "Network;WebBrowser;", PB_APP_BROWSER },
 		{ "thunar", "Files", "File manager", "thunar", "System;FileManager;", PB_APP_FILES },
+		{ "ee", "Easy Editor", "Simple text editor", "foot -e ee", "Utility;TextEditor;", PB_APP_TEXT },
 		{ "netui", "Network", "Wi-Fi & firewall TUI", "foot -e netui", "Network;Settings;", PB_WIFI_4 },
 		{ "bttui", "Bluetooth", "Bluetooth manager", "foot -e bttui", "Network;Settings;", PB_BLUETOOTH },
 		{ "htop", "System Monitor", "CPU & memory", "foot -e htop", "System;Monitor;", PB_ACTIVITY },
+		{ "settings", "Settings", "Control center & dock", "curve-shell --quick-settings", "Settings;", PB_SETTINGS },
 		{ "curve-wallpaper", "Wallpapers", "Desktop picture picker", "curve-shell --wallpaper", "Settings;DesktopSettings;", PB_APP_IMAGE },
 	};
 

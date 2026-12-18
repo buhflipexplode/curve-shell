@@ -15,6 +15,12 @@
 .Op Fl -wallpaper
 .Op Fl -notifications
 .Op Fl -dock
+.Op Fl -dock-pin Ar app
+.Op Fl -dock-unpin Ar app
+.Op Fl -dock-list
+.Op Fl -dock-hide
+.Op Fl -dock-show
+.Op Fl -dock-toggle
 .Op Fl -toggle Ar view
 .Op Fl -anchor-x Ar px
 .Op Fl -notif-dnd-toggle
@@ -103,14 +109,39 @@ with live search filtering, image thumbnails, and immediate live wallpaper
 switching via
 .Xr curvewm-ctl 1 .
 .It Fl -dock
-Run only the bottom-right Quadrant-2 radial hot-corner dock.
+Run only the bottom-right Quadrant-2 quarter-circle corner dock with subtle
+cursor-tracking coral dot and expandable pinned-app arc.
+.It Fl -dock-pin Ar app
+Pin
+.Ar app
+to
+.Pa ~/.config/curve/dock.conf
+.Pq up to 8 pinned apps
+and notify the running daemon to refresh the dock immediately.
+.It Fl -dock-unpin Ar app
+Remove
+.Ar app
+from
+.Pa ~/.config/curve/dock.conf
+and notify the running daemon.
+.It Fl -dock-list
+Print the current
+.Cm dock_hidden
+state and ordered pinned application list from
+.Pa ~/.config/curve/dock.conf .
+.It Fl -dock-hide
+Persistently hide the bottom-right corner dock and unmap it in the running daemon.
+.It Fl -dock-show
+Persistently show the bottom-right corner dock and remap it in the running daemon.
+.It Fl -dock-toggle
+Toggle bottom-right corner dock visibility persistently.
 .It Fl -toggle Ar view
 Toggle a named view
 .Pq Cm app-menu , Cm window-menu , Cm calendar , Cm quick-settings , Cm wallpaper , No or Cm notifications .
 .It Fl -hide
 Dismiss any open popover and collapse the radial dock in the active daemon.
 .It Fl -collapse-dock
-Collapse the bottom-right radial dock to its 20px mini-hub circle in the active daemon.
+Collapse the bottom-right radial dock to its flush quarter-circle corner hub in the active daemon.
 .It Fl -expand-dock
 Expand the bottom-right radial dock in the active daemon.
 .It Fl -quit

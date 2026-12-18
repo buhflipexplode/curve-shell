@@ -19,7 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define CURVE_SHELL_VERSION "0.2.4"
+#define CURVE_SHELL_VERSION "0.2.5"
 
 static void usage(FILE *out)
 {
@@ -37,6 +37,12 @@ static void usage(FILE *out)
 		"  --wallpaper             Toggle or show Wallpaper Picker popover\n"
 		"  --notifications         Toggle or show Notification Center popover\n"
 		"  --dock                  Run standalone bottom-right radial corner dock\n"
+		"  --dock-pin <app>        Pin an application to ~/.config/curve/dock.conf and refresh dock\n"
+		"  --dock-unpin <app>      Unpin an application from ~/.config/curve/dock.conf and refresh dock\n"
+		"  --dock-list             Print dock visibility and pinned apps from ~/.config/curve/dock.conf\n"
+		"  --dock-hide             Hide the bottom-right corner dock persistently\n"
+		"  --dock-show             Show the bottom-right corner dock persistently\n"
+		"  --dock-toggle           Toggle bottom-right corner dock visibility persistently\n"
 		"  --toggle <view>         Toggle view (app-menu|window-menu|calendar|quick-settings|wallpaper|notifications)\n"
 		"  --anchor-x <px>         Horizontal anchor in logical pixels (for notifications popover)\n"
 		"  --notif-dnd-toggle      Toggle Do Not Disturb and update $XDG_RUNTIME_DIR/curve-notifications.state\n"
@@ -102,9 +108,11 @@ static bool render_dock_png(shell_state_t *st, const ui_fonts_t *fonts,
                             bool expanded, const char *path)
 {
 	st->dock_expanded = expanded;
-	st->dock_hover_idx = expanded ? 0 : -1;
+	st->dock_hidden = false;
+	if (!st->dock_ctx_open)
+		st->dock_hover_idx = expanded ? 0 : -1;
 	int sz = expanded ? DOCK_EXPANDED_SIZE : DOCK_COLLAPSED_SIZE;
-	int pad = 24;
+	int pad = expanded ? 28 : 90;
 	int bw = sz + pad, bh = sz + pad;
 	uint32_t *pix = calloc((size_t)bw * (size_t)bh, sizeof(uint32_t));
 	if (!pix) return false;
@@ -129,11 +137,55 @@ static bool render_dock_png(shell_state_t *st, const ui_fonts_t *fonts,
 	return ok;
 }
 
+static bool render_dock_dot_proof(shell_state_t *st, const ui_fonts_t *fonts,
+                                  float cursor_x, float cursor_y,
+                                  const char *label, const char *path)
+{
+	st->dock_hidden = false;
+	st->dock_expanded = false;
+	st->dock_ctx_open = false;
+	st->dock_hover_idx = -1;
+	dock_update_cursor_global(st, cursor_x, cursor_y, 0.0f, 0.0f, 1280.0f, 720.0f);
+	st->dock_dot_dx = st->dock_dot_target_dx;
+	st->dock_dot_dy = st->dock_dot_target_dy;
+
+	int bw = 180, bh = 140;
+	uint32_t *pix = calloc((size_t)bw * (size_t)bh, sizeof(uint32_t));
+	if (!pix) return false;
+
+	ui_surface_t s;
+	bool ok = false;
+	if (ui_surface_init(&s, pix, bw, bh)) {
+		paint_scenic_backdrop(&s);
+		if (label && fonts && fonts->sans_sm) {
+			ui_draw_text(&s, fonts->sans_bold, 10, 20, 0xFFF5ECEEu, label);
+			char coords[48];
+			snprintf(coords, sizeof(coords), "dx=%+.1f dy=%+.1f", st->dock_dot_dx, st->dock_dot_dy);
+			ui_draw_text(&s, fonts->mono, 10, 36, 0xFFEA8383u, coords);
+		}
+		ui_surface_t sub;
+		uint32_t *subpix = calloc((size_t)DOCK_COLLAPSED_SIZE * DOCK_COLLAPSED_SIZE, sizeof(uint32_t));
+		if (subpix && ui_surface_init(&sub, subpix, DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE)) {
+			dock_render(st, &sub, fonts);
+			pixman_image_composite32(PIXMAN_OP_OVER, sub.img, NULL, s.img,
+			                         0, 0, 0, 0,
+			                         bw - DOCK_COLLAPSED_SIZE, bh - DOCK_COLLAPSED_SIZE,
+			                         DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE);
+			ui_surface_fini(&sub);
+		}
+		free(subpix);
+		ok = ui_surface_write_png(&s, path);
+		ui_surface_fini(&s);
+	}
+	free(pix);
+	return ok;
+}
+
 /* Render side-by-side 24-bit X11 shaped + wallpaper-sampled proof (collapsed & expanded) */
 static bool render_x11_shaped_dock_proof(shell_state_t *st, const ui_fonts_t *fonts,
                                          const char *path)
 {
-	int W = 440, H = 220;
+	int W = 520, H = 280;
 	uint32_t *pix = calloc((size_t)W * (size_t)H, sizeof(uint32_t));
 	if (!pix) return false;
 
@@ -142,18 +194,22 @@ static bool render_x11_shaped_dock_proof(shell_state_t *st, const ui_fonts_t *fo
 	if (ui_surface_init(&s, pix, W, H)) {
 		paint_scenic_backdrop(&s);
 
-		/* Left panel: X11 collapsed 20px mini-circle + coral dot at (180, 200) */
-		ui_draw_text(&s, fonts->sans_bold, 16, 24, 0xFFF5ECEEu, "X11 Collapsed Mini-Hub");
-		ui_fill_rect(&s, 185, 36, 1, H - 48, 0x55FFFFFFu);
+		/* Left panel: X11 collapsed flush quarter-circle + coral dot */
+		ui_draw_text(&s, fonts->sans_bold, 16, 24, 0xFFF5ECEEu, "X11 Flush Quarter-Circle");
+		ui_fill_rect(&s, 230, 36, 1, H - 36, 0x55FFFFFFu);
 		{
+			st->dock_hidden = false;
 			st->dock_expanded = false;
+			st->dock_ctx_open = false;
 			st->dock_hover_idx = -1;
+			st->dock_dot_dx = -3.2f;
+			st->dock_dot_dy = -2.0f;
 			int sz = DOCK_COLLAPSED_SIZE;
 			uint32_t *dp = calloc((size_t)sz * (size_t)sz, sizeof(uint32_t));
 			ui_surface_t ds;
 			if (dp && ui_surface_init(&ds, dp, sz, sz)) {
 				dock_render(st, &ds, fonts);
-				int wx = 175 - sz, wy = H - 14 - sz;
+				int wx = 230 - sz, wy = H - sz;
 				/* Simulate 24-bit X11 _XROOTPMAP_ID blend + XShape clip */
 				for (int y = 0; y < sz; y++) {
 					for (int x = 0; x < sz; x++) {
@@ -176,18 +232,18 @@ static bool render_x11_shaped_dock_proof(shell_state_t *st, const ui_fonts_t *fo
 			free(dp);
 		}
 
-		/* Right panel: X11 expanded 152px radial fan blended over _XROOTPMAP_ID */
-		ui_draw_text(&s, fonts->sans_bold, 202, 24, 0xFFF5ECEEu, "X11 Shaped Radial Dock");
+		/* Right panel: X11 expanded 220px radial fan blended over _XROOTPMAP_ID */
+		ui_draw_text(&s, fonts->sans_bold, 248, 24, 0xFFF5ECEEu, "X11 Shaped Radial Dock");
 		{
 			st->dock_expanded = true;
-			st->dock_orbit = 1.0f;
-			st->dock_hover_idx = 4; /* highlight Wallpaper orb */
+			st->dock_ctx_open = false;
+			st->dock_hover_idx = 1;
 			int sz = DOCK_EXPANDED_SIZE;
 			uint32_t *dp = calloc((size_t)sz * (size_t)sz, sizeof(uint32_t));
 			ui_surface_t ds;
 			if (dp && ui_surface_init(&ds, dp, sz, sz)) {
 				dock_render(st, &ds, fonts);
-				int wx = W - 14 - sz, wy = H - 14 - sz;
+				int wx = W - sz, wy = H - sz;
 				for (int y = 0; y < sz; y++) {
 					for (int x = 0; x < sz; x++) {
 						uint32_t p = dp[y * sz + x];
@@ -336,6 +392,15 @@ static int run_render_proofs(const char *dir)
 	snprintf(path, sizeof(path), "%s/app-menu.png", dir);
 	ok &= render_single_card_png(&st, &fonts, VIEW_APP_MENU, path);
 
+	/* App Menu pin/unpin visual proof with clear coral pinned & muted unpinned icons */
+	dock_config_defaults(&st.dock_cfg);
+	st.dock_hidden = false;
+	st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+	st.hover_id = 301; /* hover pin button on slot 1 */
+	snprintf(path, sizeof(path), "%s/app-menu-pin.png", dir);
+	ok &= render_single_card_png(&st, &fonts, VIEW_APP_MENU, path);
+	st.hover_id = -1;
+
 	snprintf(path, sizeof(path), "%s/window-menu.png", dir);
 	st.win_selected = 4;
 	ok &= render_single_card_png(&st, &fonts, VIEW_WINDOW_MENU, path);
@@ -346,7 +411,15 @@ static int run_render_proofs(const char *dir)
 	snprintf(path, sizeof(path), "%s/quick-settings.png", dir);
 	st.qs_expand = QS_EXPAND_NONE;
 	st.qs_scroll = 0;
+	st.dock_hidden = false;
 	ok &= render_single_card_png(&st, &fonts, VIEW_QUICK_SETTINGS, path);
+
+	snprintf(path, sizeof(path), "%s/quick-settings-dock-toggle.png", dir);
+	st.qs_expand = QS_EXPAND_NONE;
+	st.qs_scroll = 0;
+	st.hover_id = 251; /* highlight Corner Dock toggle row */
+	ok &= render_single_card_png(&st, &fonts, VIEW_QUICK_SETTINGS, path);
+	st.hover_id = -1;
 
 	snprintf(path, sizeof(path), "%s/quick-settings-expanded.png", dir);
 	st.qs_expand = QS_EXPAND_OUTPUT;
@@ -393,9 +466,39 @@ static int run_render_proofs(const char *dir)
 	snprintf(path, sizeof(path), "%s/wallpaper-picker.png", dir);
 	ok &= render_single_card_png(&st, &fonts, VIEW_WALLPAPER, path);
 
+	/* Wave 33 Quarter-Circle & Subtle Cursor-Tracking Coral Dot Proofs */
+	snprintf(path, sizeof(path), "%s/dock-collapsed-quarter.png", dir);
+	ok &= render_dock_dot_proof(&st, &fonts, 1280.0f, 720.0f, "Rest (Corner)", path);
+
+	snprintf(path, sizeof(path), "%s/dock-dot-topleft.png", dir);
+	ok &= render_dock_dot_proof(&st, &fonts, 0.0f, 0.0f, "Cursor Top-Left", path);
+
+	snprintf(path, sizeof(path), "%s/dock-dot-left.png", dir);
+	ok &= render_dock_dot_proof(&st, &fonts, 0.0f, 720.0f, "Cursor Bottom-Left", path);
+
+	snprintf(path, sizeof(path), "%s/dock-dot-top.png", dir);
+	ok &= render_dock_dot_proof(&st, &fonts, 1280.0f, 0.0f, "Cursor Top-Right", path);
+
+	/* Custom pinned dock (6 apps + compact right-click Matte-Dark context menu) */
+	dock_config_defaults(&st.dock_cfg);
+	dock_config_pin(&st.dock_cfg, "htop");
+	st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+	st.dock_ctx_open = true;
+	st.dock_ctx_item_idx = 2;
+	st.dock_ctx_x = 12;
+	st.dock_ctx_y = 14;
+	st.dock_ctx_hover = 2;
+	snprintf(path, sizeof(path), "%s/dock-expanded-custom.png", dir);
+	ok &= render_dock_png(&st, &fonts, true, path);
+	st.dock_ctx_open = false;
+	st.dock_ctx_item_idx = -1;
+	st.dock_ctx_hover = -1;
+
 	snprintf(path, sizeof(path), "%s/radial-dock.png", dir);
 	ok &= render_dock_png(&st, &fonts, true, path);
 
+	st.dock_dot_dx = 0.0f;
+	st.dock_dot_dy = 0.0f;
 	snprintf(path, sizeof(path), "%s/radial-dock-collapsed.png", dir);
 	ok &= render_dock_png(&st, &fonts, false, path);
 
@@ -412,7 +515,7 @@ static int run_render_proofs(const char *dir)
 			ui_fill_rect(&s, 0, 0, W, 38, 0xFF181416u);
 			ui_fill_rect(&s, 0, 37, W, 1, 0xFF32282Bu);
 			ui_draw_glyph_centered(&s, fonts.icon, 24.0f, 19.0f, 0xFFEA8383u, PB_CURVE_LINUX);
-			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.4 Visual Proof (Mic + Audio Profiles + Notification Center)");
+			ui_draw_text(&s, fonts.sans_bold, 38, 24, 0xFFF5ECEEu, "Curve Shell 0.2.5 Visual Proof (Quarter-Circle Dock + Custom Pins + Hide Toggle)");
 
 			st.active_view = VIEW_APP_MENU;
 			view_card_rect(&st, W, H, NULL, NULL, NULL, NULL);
@@ -480,6 +583,12 @@ int main(int argc, char **argv)
 	bool send_quit = false;
 	bool notif_dnd_toggle = false;
 	bool notif_clear = false;
+	bool dock_list = false;
+	bool dock_hide = false;
+	bool dock_show = false;
+	bool dock_toggle = false;
+	const char *dock_pin_arg = NULL;
+	const char *dock_unpin_arg = NULL;
 	bool theme_override = false;
 	bool theme_light = false;
 	int anchor_x = -1;
@@ -506,6 +615,12 @@ int main(int argc, char **argv)
 		{ "anchor-x",         required_argument, NULL, 16 },
 		{ "notif-dnd-toggle", no_argument,       NULL, 17 },
 		{ "notif-clear",      no_argument,       NULL, 18 },
+		{ "dock-pin",         required_argument, NULL, 19 },
+		{ "dock-unpin",       required_argument, NULL, 20 },
+		{ "dock-list",        no_argument,       NULL, 21 },
+		{ "dock-hide",        no_argument,       NULL, 22 },
+		{ "dock-show",        no_argument,       NULL, 23 },
+		{ "dock-toggle",      no_argument,       NULL, 24 },
 		{ "version",          no_argument,       NULL, 'v' },
 		{ "help",             no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
@@ -551,6 +666,12 @@ int main(int argc, char **argv)
 		}
 		case 17: notif_dnd_toggle = true; break;
 		case 18: notif_clear = true; break;
+		case 19: dock_pin_arg = optarg; break;
+		case 20: dock_unpin_arg = optarg; break;
+		case 21: dock_list = true; break;
+		case 22: dock_hide = true; break;
+		case 23: dock_show = true; break;
+		case 24: dock_toggle = true; break;
 		case 'v':
 			printf("curve-shell %s\n", CURVE_SHELL_VERSION);
 			return 0;
@@ -572,6 +693,68 @@ int main(int argc, char **argv)
 		char reply[128];
 		(void)ipc_shell_send("notif-reload", reply, sizeof(reply));
 		return ok ? 0 : 1;
+	}
+
+	if (dock_list || dock_pin_arg || dock_unpin_arg || dock_hide || dock_show || dock_toggle) {
+		desktop_app_list_t apps;
+		desktop_apps_load(&apps);
+		dock_config_t cfg;
+		dock_config_load(&cfg);
+		bool changed = false;
+
+		if (dock_pin_arg) {
+			char norm[64];
+			if (!dock_normalize_app_id(&apps, dock_pin_arg, norm, sizeof(norm))) {
+				fprintf(stderr, "curve-shell: invalid app id '%s'\n", dock_pin_arg);
+				return 1;
+			}
+			if (!dock_config_is_pinned(&cfg, norm)) {
+				if (!dock_config_pin(&cfg, norm)) {
+					fprintf(stderr, "curve-shell: cannot pin '%s' (max %d pinned apps)\n",
+					        norm, DOCK_MAX_PINNED);
+					return 1;
+				}
+				changed = true;
+			}
+		}
+		if (dock_unpin_arg) {
+			char norm[64];
+			if (!dock_normalize_app_id(&apps, dock_unpin_arg, norm, sizeof(norm))) {
+				fprintf(stderr, "curve-shell: invalid app id '%s'\n", dock_unpin_arg);
+				return 1;
+			}
+			if (dock_config_unpin(&cfg, norm))
+				changed = true;
+		}
+		if (dock_hide) {
+			cfg.dock_hidden = true;
+			changed = true;
+		} else if (dock_show) {
+			cfg.dock_hidden = false;
+			changed = true;
+		} else if (dock_toggle) {
+			cfg.dock_hidden = !cfg.dock_hidden;
+			changed = true;
+		}
+
+		if (changed) {
+			if (!dock_config_save(&cfg)) {
+				fprintf(stderr, "curve-shell: failed saving dock config\n");
+				return 1;
+			}
+			char reply[128];
+			(void)ipc_shell_send("dock-reload", reply, sizeof(reply));
+		}
+
+		if (dock_list) {
+			dock_resolved_item_t items[DOCK_MAX_PINNED];
+			int n = dock_resolve_items(&cfg, &apps, items, DOCK_MAX_PINNED);
+			printf("dock_hidden=%d\n", cfg.dock_hidden ? 1 : 0);
+			for (int i = 0; i < n; i++) {
+				printf("%d. %s (%s)\n", i + 1, items[i].id, items[i].label);
+			}
+		}
+		return 0;
 	}
 
 	if (send_hide || send_quit || send_collapse_dock || send_expand_dock) {

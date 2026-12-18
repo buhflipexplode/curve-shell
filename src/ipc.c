@@ -293,6 +293,50 @@ bool ipc_wm_get_status(wm_status_t *st)
 	return true;
 }
 
+bool ipc_wm_parse_cursor_pos(const char *reply, int *out_x, int *out_y,
+                             int *out_ox, int *out_oy, int *out_ow, int *out_oh)
+{
+	if (!reply || strncmp(reply, "OK ", 3) != 0)
+		return false;
+	int x = 0, y = 0, ox = 0, oy = 0, ow = 0, oh = 0;
+	if (sscanf(reply, "OK x=%d y=%d ox=%d oy=%d ow=%d oh=%d",
+	           &x, &y, &ox, &oy, &ow, &oh) != 6)
+		return false;
+	if (ow <= 0 || oh <= 0)
+		return false;
+	if (out_x) *out_x = x;
+	if (out_y) *out_y = y;
+	if (out_ox) *out_ox = ox;
+	if (out_oy) *out_oy = oy;
+	if (out_ow) *out_ow = ow;
+	if (out_oh) *out_oh = oh;
+	return true;
+}
+
+bool ipc_wm_get_cursor_pos(int *out_x, int *out_y,
+                           int *out_ox, int *out_oy, int *out_ow, int *out_oh)
+{
+	static char cached_sock[256];
+	char reply[128];
+
+	if (cached_sock[0] && unix_exchange(cached_sock, "cursor-pos", reply, sizeof(reply), false)) {
+		if (ipc_wm_parse_cursor_pos(reply, out_x, out_y, out_ox, out_oy, out_ow, out_oh))
+			return true;
+		cached_sock[0] = '\0';
+		return false;
+	}
+
+	if (!ipc_find_wm_socket(cached_sock, sizeof(cached_sock))) {
+		cached_sock[0] = '\0';
+		return false;
+	}
+	if (!unix_exchange(cached_sock, "cursor-pos", reply, sizeof(reply), false)) {
+		cached_sock[0] = '\0';
+		return false;
+	}
+	return ipc_wm_parse_cursor_pos(reply, out_x, out_y, out_ox, out_oy, out_ow, out_oh);
+}
+
 bool ipc_wm_send_cmd(const char *cmd, char *reply, size_t reply_cap)
 {
 	char sock[256];

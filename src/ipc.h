@@ -68,6 +68,10 @@ typedef struct quick_state {
 bool ipc_find_wm_socket(char *out, size_t cap);
 void ipc_wm_status_parse(const char *kv_text, wm_status_t *st);
 bool ipc_wm_get_status(wm_status_t *st);
+bool ipc_wm_parse_cursor_pos(const char *reply, int *out_x, int *out_y,
+                             int *out_ox, int *out_oy, int *out_ow, int *out_oh);
+bool ipc_wm_get_cursor_pos(int *out_x, int *out_y,
+                           int *out_ox, int *out_oy, int *out_ow, int *out_oh);
 bool ipc_wm_send_cmd(const char *cmd, char *reply, size_t reply_cap);
 bool ipc_wm_app_is_running(const wm_status_t *st, const char *app_id);
 int  ipc_wm_subscribe(void);

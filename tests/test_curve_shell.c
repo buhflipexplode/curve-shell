@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: 0BSD */
 #include "../src/backend.h"
 #include "../src/desktop_apps.h"
+#include "../src/dock_config.h"
 #include "../src/ipc.h"
 #include "../src/pebble.h"
 #include "../src/theme.h"
@@ -10,6 +11,7 @@
 #include "../src/xcursor_file.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -250,12 +252,18 @@ static void test_hover_motion_dirty_tracking(void)
 	assert(st.want_redraw == true);
 	st.want_redraw = false;
 
-	/* Move 30+ continuous steps inside that SAME app card: 0 redraws! */
-	for (int x = 31; x < 150; x += 3) {
+	/* Move 30+ continuous steps inside that SAME app card body: 0 redraws! */
+	for (int x = 31; x < 136; x += 3) {
 		view_pointer_move(&st, x, 75);
 		assert(st.hover_id == 100);
 		assert(st.want_redraw == false);
 	}
+
+	/* Cross onto the slot 0 Pin button (141..162, 61..82): 1 redraw */
+	view_pointer_move(&st, 148, 70);
+	assert(st.hover_id == 300);
+	assert(st.want_redraw == true);
+	st.want_redraw = false;
 
 	/* Cross into second app card (slot 1 at 174..328, 56..108): 1 redraw */
 	view_pointer_move(&st, 200, 75);
@@ -283,13 +291,16 @@ static void test_zero_shadow_and_collapsed_minihub_dock(void)
 	assert(pix[0] == 0x00000000u);
 	ui_surface_fini(&s);
 
-	/* Verify Item 10: collapsed dock renders complete mini-hub circle with #EA8383 center dot
-	 * and transparent 5px margin around all 4 edges! */
+	/* Verify collapsed quarter-circle corner dock tucked flush against bottom-right edge
+	 * with #EA8383 coral dot at resting visual center and transparent top-left exterior! */
 	shell_state_t st;
 	shell_state_init(&st);
 	st.theme_override = true;
 	st.theme_override_light = false;
+	st.dock_hidden = false;
 	st.dock_expanded = false;
+	st.dock_dot_dx = 0.0f;
+	st.dock_dot_dy = 0.0f;
 
 	uint32_t dpix[DOCK_COLLAPSED_SIZE * DOCK_COLLAPSED_SIZE];
 	memset(dpix, 0, sizeof(dpix));
@@ -297,23 +308,21 @@ static void test_zero_shadow_and_collapsed_minihub_dock(void)
 	assert(ui_surface_init(&ds, dpix, DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE));
 	dock_render(&st, &ds, NULL);
 
-	/* Center of mini-hub circle (sz - 15, sz - 15) must be solid #EA8383 coral dot */
-	int cx = DOCK_COLLAPSED_SIZE - 15;
-	int cy = DOCK_COLLAPSED_SIZE - 15;
+	/* Resting coral dot at (sz - 20.2, sz - 20.2) -> pixel (29, 29) must be solid #EA8383 */
+	int cx = DOCK_COLLAPSED_SIZE - 21;
+	int cy = DOCK_COLLAPSED_SIZE - 21;
 	assert(dpix[cy * DOCK_COLLAPSED_SIZE + cx] == 0xFFEA8383u);
 
-	/* Ring between coral dot and outer border (cx - 6, cy) must be Matte Dark bg_surface #211B1E */
-	assert(dpix[cy * DOCK_COLLAPSED_SIZE + (cx - 6)] == 0xFF211B1Eu);
+	/* Flush bottom-right corner pixel (sz - 1, sz - 1) must be solid Matte Dark #211B1E (zero floating gap!) */
+	assert(dpix[DOCK_COLLAPSED_SIZE * DOCK_COLLAPSED_SIZE - 1] == 0xFF211B1Eu);
 
-	/* All 4 outer corners of the 30x30 box must be 100% transparent (circle is uncropped!) */
+	/* Top-left exterior (0, 0) outside the R=48px arc must be 100% transparent */
 	assert(dpix[0] == 0x00000000u);
-	assert(dpix[DOCK_COLLAPSED_SIZE - 1] == 0x00000000u);
-	assert(dpix[(DOCK_COLLAPSED_SIZE - 1) * DOCK_COLLAPSED_SIZE] == 0x00000000u);
-	assert(dpix[DOCK_COLLAPSED_SIZE * DOCK_COLLAPSED_SIZE - 1] == 0x00000000u);
+	assert(dpix[5 * DOCK_COLLAPSED_SIZE + 5] == 0x00000000u);
 
 	ui_surface_fini(&ds);
 	shell_state_fini(&st);
-	printf("PASS: test_zero_shadow_and_collapsed_minihub_dock\n");
+	printf("PASS: test_zero_shadow_and_collapsed_quarter_dock\n");
 }
 
 static void test_recursive_wallpaper_scanner_and_thumbs(void)
@@ -384,39 +393,46 @@ static void test_recursive_wallpaper_scanner_and_thumbs(void)
 
 static void test_dock_click_outside_orbs_collapses(void)
 {
+	char tmpdir[] = "/tmp/curve-shell-dock-XXXXXX";
+	assert(mkdtemp(tmpdir) != NULL);
+	char conf[300];
+	snprintf(conf, sizeof(conf), "%s/dock.conf", tmpdir);
+	setenv("CURVE_DOCK_CONF", conf, 1);
+
 	shell_state_t st;
 	shell_state_init(&st);
+	st.dock_hidden = false;
 
-	/* 1. Hover into bottom-right corner -> expands dock */
+	/* 1. Hover into bottom-right quarter-circle -> expands dock */
 	assert(st.dock_expanded == false);
-	dock_pointer_move(&st, DOCK_COLLAPSED_SIZE - 10, DOCK_COLLAPSED_SIZE - 10,
+	dock_pointer_move(&st, DOCK_COLLAPSED_SIZE - 14, DOCK_COLLAPSED_SIZE - 14,
 	                  DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE);
 	assert(st.dock_expanded == true);
 
-	/* 2. Click inner hub (150, 150 in 164x164 box, not an orb) -> collapses immediately
-	 *    AND stays collapsed during tiny pointer jitter near corner until pointer leaves >28px! */
-	dock_pointer_button(&st, DOCK_EXPANDED_SIZE - 14, DOCK_EXPANDED_SIZE - 14,
+	/* 2. Click inner hub (not an orb) -> collapses immediately
+	 *    AND stays collapsed during tiny pointer jitter near corner until pointer leaves >52px! */
+	dock_pointer_button(&st, DOCK_EXPANDED_SIZE - 18, DOCK_EXPANDED_SIZE - 18,
 	                    DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
 	assert(st.dock_expanded == false);
 	assert(st.dock_rearm_leave == true);
 
-	dock_pointer_move(&st, DOCK_COLLAPSED_SIZE - 12, DOCK_COLLAPSED_SIZE - 12,
+	dock_pointer_move(&st, DOCK_COLLAPSED_SIZE - 16, DOCK_COLLAPSED_SIZE - 16,
 	                  DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE);
 	assert(st.dock_expanded == false);
 
-	/* Move >28px out of corner -> rearms hover expansion */
+	/* Move >52px out of corner -> rearms hover expansion */
 	dock_pointer_move(&st, -20, -20, DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE);
 	assert(st.dock_rearm_leave == false);
 
-	/* 3. Clicking the collapsed 20px mini-circle explicitly expands dock */
-	dock_pointer_button(&st, DOCK_COLLAPSED_SIZE - 15, DOCK_COLLAPSED_SIZE - 15,
+	/* 3. Clicking the collapsed quarter-circle explicitly expands dock */
+	dock_pointer_button(&st, DOCK_COLLAPSED_SIZE - 20, DOCK_COLLAPSED_SIZE - 20,
 	                    DOCK_COLLAPSED_SIZE, DOCK_COLLAPSED_SIZE, 1u, true);
 	assert(st.dock_expanded == true);
 
-	/* 4. Click empty fan background between inner hub and orbital ring (r ~ 72px at 135 deg) -> collapses! */
-	assert(!dock_hit_orb(&st, DOCK_EXPANDED_SIZE - 51, DOCK_EXPANDED_SIZE - 51,
+	/* 4. Click empty fan background between inner hub and orbital ring (r ~ 105px at 135 deg) -> collapses! */
+	assert(!dock_hit_orb(&st, DOCK_EXPANDED_SIZE - 75, DOCK_EXPANDED_SIZE - 75,
 	                     DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, NULL));
-	dock_pointer_button(&st, DOCK_EXPANDED_SIZE - 51, DOCK_EXPANDED_SIZE - 51,
+	dock_pointer_button(&st, DOCK_EXPANDED_SIZE - 75, DOCK_EXPANDED_SIZE - 75,
 	                    DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
 	assert(st.dock_expanded == false);
 
@@ -431,23 +447,25 @@ static void test_dock_click_outside_orbs_collapses(void)
 	assert(st.dock_expanded == false);
 	assert(strncmp(reply, "OK collapsed", 12) == 0);
 
-	/* 6. Clicking an internal-view orb (slot 4 when orbit=4 -> Wallpaper) opens view AND collapses dock */
+	/* 6. Clicking an internal-view orb (slot 4 in default 5-item dock = "settings") opens Quick Settings AND collapses dock */
 	st.dock_expanded = true;
-	st.dock_orbit = 4.0f; /* slot 0 = DOCK_ITEMS[4] ("wallpaper") */
 	int hit_slot = -1;
-	/* slot 0 is at angle 101 deg, r=104 -> x = 164 - 20 = 144, y = 164 - 102 = 62 */
-	assert(dock_hit_orb(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, &hit_slot));
-	assert(hit_slot == 0);
-	dock_pointer_button(&st, 144, 62, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	/* For 5 items: slot 4 is at angle 99 deg, r=176 -> x = 232 + 176*cos(99) = 204, y = 232 - 176*sin(99) = 58 */
+	assert(dock_hit_orb(&st, 204, 58, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, &hit_slot));
+	assert(hit_slot == 4);
+	dock_pointer_button(&st, 204, 58, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
 	assert(st.dock_expanded == false);
-	assert(st.want_open_view == VIEW_WALLPAPER);
+	assert(st.want_open_view == VIEW_QUICK_SETTINGS);
 
-	/* 7. Moving pointer outside >168px radius collapses dock */
+	/* 7. Moving pointer outside >234px radius collapses dock */
 	st.dock_expanded = true;
 	dock_pointer_move(&st, -20, -20, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE);
 	assert(st.dock_expanded == false);
 
 	shell_state_fini(&st);
+	unsetenv("CURVE_DOCK_CONF");
+	unlink(conf);
+	rmdir(tmpdir);
 	printf("PASS: test_dock_click_outside_orbs_collapses\n");
 }
 
@@ -656,13 +674,13 @@ static void test_qs_mic_and_audio_switcher(void)
 	shell_state_init(&st);
 	audio_set_runner(fake_audio_runner);
 
-	/* Case 1: 0 real mics -> compact card height without Microphone row */
+	/* Case 1: 0 real mics -> compact card height without Microphone row (with Corner Dock switch) */
 	memset(&st.audio, 0, sizeof(st.audio));
 	st.active_view = VIEW_QUICK_SETTINGS;
 	int x0, y0, w0, h0;
 	view_card_rect(&st, 1280, 720, &x0, &y0, &w0, &h0);
 	assert(w0 == 300);
-	assert(h0 == 402); /* exact legacy height with 0 audio devices */
+	assert(h0 == 444); /* 392 + 52 with Corner Dock row and 0 audio devices */
 	assert(!audio_has_mic(&st.audio));
 
 	/* Case 2: 1 sink + 2 real mics + 2 cards (1 sleeping) -> mic slider + selectors */
@@ -706,16 +724,16 @@ static void test_qs_mic_and_audio_switcher(void)
 	assert(audio_has_mic(&st.audio));
 	assert(h1 > h0 + 100); /* mic slider + output/input selectors */
 
-	/* Click mic mute button at (18, 350+24) */
+	/* Click mic mute button at (18, 392+24 = 416) */
 	g_fake_audio_calls = 0;
-	view_pointer_button(&st, 18, 374, 1, true);
-	view_pointer_button(&st, 18, 374, 1, false);
+	view_pointer_button(&st, 18, 416, 1, true);
+	view_pointer_button(&st, 18, 416, 1, false);
 	assert(g_fake_audio_calls > 0);
 	assert(st.audio.sources[0].muted == true);
 	assert(strstr(g_last_audio_cmd, "set-source-mute") != NULL);
 
 	/* Scroll wheel on mic slider changes volume */
-	st.hover_y = 374;
+	st.hover_y = 416;
 	view_pointer_scroll(&st, -1); /* up -> +5% */
 	assert(st.audio.sources[0].vol_pct == 85);
 	assert(strstr(g_last_audio_cmd, "set-source-volume") != NULL);
@@ -735,7 +753,9 @@ static void test_qs_mic_and_audio_switcher(void)
 	view_pointer_scroll(&st, 2);
 	assert(st.qs_scroll > 0);
 
-	/* Keyboard navigation focuses sliders & audio controls */
+	/* Keyboard navigation focuses Corner Dock switch, sliders & audio controls */
+	view_key_event(&st, XKB_KEY_Down, "");
+	assert(st.qs_focus == 251);
 	view_key_event(&st, XKB_KEY_Down, "");
 	assert(st.qs_focus == 401);
 	view_key_event(&st, XKB_KEY_Down, "");
@@ -803,6 +823,244 @@ static void test_notifications_view_and_anchor(void)
 	printf("PASS: test_notifications_view_and_anchor\n");
 }
 
+static void test_dock_config_parse_save_pin_unpin_reorder_hide(void)
+{
+	char tmpdir[] = "/tmp/curve-shell-dcfg-XXXXXX";
+	assert(mkdtemp(tmpdir) != NULL);
+	char conf[300];
+	snprintf(conf, sizeof(conf), "%s/dock.conf", tmpdir);
+	setenv("CURVE_DOCK_CONF", conf, 1);
+
+	/* 1. Missing file falls back cleanly to 5 sensible defaults */
+	dock_config_t cfg;
+	assert(dock_config_load(&cfg) == false);
+	assert(cfg.dock_hidden == false);
+	assert(cfg.pinned_count == 5);
+	assert(strcmp(cfg.pinned[0], "foot") == 0);
+	assert(strcmp(cfg.pinned[1], "firefox") == 0);
+	assert(strcmp(cfg.pinned[2], "thunar") == 0);
+	assert(strcmp(cfg.pinned[3], "ee") == 0);
+	assert(strcmp(cfg.pinned[4], "settings") == 0);
+
+	/* 2. Pin up to DOCK_MAX_PINNED (8), reject duplicates and 9th */
+	assert(dock_config_pin(&cfg, "foot") == false);
+	assert(dock_config_pin(&cfg, "htop") == true);
+	assert(dock_config_pin(&cfg, "wallpaper") == true);
+	assert(dock_config_pin(&cfg, "netui") == true);
+	assert(cfg.pinned_count == 8);
+	assert(dock_config_pin(&cfg, "bttui") == false);
+
+	/* 3. Reorder Move Left / Move Right and Unpin */
+	assert(dock_config_move(&cfg, 0, -1) == false);
+	assert(dock_config_move(&cfg, 1, -1) == true);
+	assert(strcmp(cfg.pinned[0], "firefox") == 0);
+	assert(strcmp(cfg.pinned[1], "foot") == 0);
+	assert(dock_config_move(&cfg, 0, +1) == true);
+	assert(strcmp(cfg.pinned[0], "foot") == 0);
+	assert(dock_config_unpin(&cfg, "netui") == true);
+	assert(cfg.pinned_count == 7);
+	assert(!dock_config_is_pinned(&cfg, "netui"));
+
+	/* 4. Persist dock_hidden=1 and reload cleanly */
+	cfg.dock_hidden = true;
+	assert(dock_config_save(&cfg) == true);
+
+	dock_config_t reloaded;
+	assert(dock_config_load(&reloaded) == true);
+	assert(reloaded.dock_hidden == true);
+	assert(reloaded.pinned_count == 7);
+	assert(strcmp(reloaded.pinned[5], "htop") == 0);
+	assert(strcmp(reloaded.pinned[6], "wallpaper") == 0);
+
+	/* 5. Pure parse of custom INI + normalization */
+	dock_config_t parsed;
+	assert(dock_config_parse("# comment\ndock_hidden=0\npinned=foot, ee , settings\n", &parsed));
+	assert(parsed.dock_hidden == false);
+	assert(parsed.pinned_count == 3);
+	assert(strcmp(parsed.pinned[1], "ee") == 0);
+
+	desktop_app_list_t apps;
+	memset(&apps, 0, sizeof(apps));
+	desktop_apps_add_fallbacks(&apps);
+	char norm[64];
+	assert(dock_normalize_app_id(&apps, "Easy Editor", norm, sizeof(norm)));
+	assert(strcmp(norm, "ee") == 0);
+	assert(dock_normalize_app_id(&apps, "firefox.desktop", norm, sizeof(norm)));
+	assert(strcmp(norm, "firefox") == 0);
+
+	dock_resolved_item_t items[DOCK_MAX_PINNED];
+	int n = dock_resolve_items(&parsed, &apps, items, DOCK_MAX_PINNED);
+	assert(n == 3);
+	assert(items[0].glyph == PB_APP_TERMINAL);
+	assert(items[1].glyph == PB_APP_TEXT);
+	assert(items[2].open_view == VIEW_QUICK_SETTINGS);
+
+	unsetenv("CURVE_DOCK_CONF");
+	unlink(conf);
+	rmdir(tmpdir);
+	printf("PASS: test_dock_config_parse_save_pin_unpin_reorder_hide\n");
+}
+
+static void test_dock_dot_tracking_math_and_idle_redraw(void)
+{
+	float dx = 0.0f, dy = 0.0f;
+
+	/* 1. Cursor top-left (0, 0) -> shifts subtly up-left, strictly clamped within DOCK_DOT_MAX_SHIFT */
+	dock_compute_dot_target(0.0f, 0.0f, 0.0f, 0.0f, 1280.0f, 720.0f, &dx, &dy);
+	assert(dx < -3.0f && dy < -1.5f);
+	assert(hypotf(dx, dy) <= DOCK_DOT_MAX_SHIFT + 0.01f);
+
+	/* 2. Cursor bottom-left (0, 720) -> shifts purely left */
+	dock_compute_dot_target(0.0f, 720.0f, 0.0f, 0.0f, 1280.0f, 720.0f, &dx, &dy);
+	assert(dx < -4.0f && fabsf(dy) < 0.01f);
+
+	/* 3. Cursor top-right (1280, 0) -> shifts purely up */
+	dock_compute_dot_target(1280.0f, 0.0f, 0.0f, 0.0f, 1280.0f, 720.0f, &dx, &dy);
+	assert(fabsf(dx) < 0.01f && dy < -4.0f);
+
+	/* 4. Cursor directly on bottom-right corner (1280, 720) -> settles cleanly at (0, 0) */
+	dock_compute_dot_target(1280.0f, 720.0f, 0.0f, 0.0f, 1280.0f, 720.0f, &dx, &dy);
+	assert(fabsf(dx) < 0.01f && fabsf(dy) < 0.01f);
+
+	/* 5. Extreme coords never clip outside quarter-circle arc or edges */
+	dock_compute_dot_target(-5000.0f, -5000.0f, 0.0f, 0.0f, 1280.0f, 720.0f, &dx, &dy);
+	float rel_x = -DOCK_DOT_REST_OFFSET + dx;
+	float rel_y = -DOCK_DOT_REST_OFFSET + dy;
+	assert(hypotf(rel_x, rel_y) + DOCK_DOT_RADIUS <= DOCK_COLLAPSED_RADIUS - 2.0f);
+
+	/* 6. Smoothing converges and triggers ZERO redraws once stationary (< 0.25px delta) */
+	shell_state_t st;
+	shell_state_init(&st);
+	st.dock_hidden = false;
+	st.dock_expanded = false;
+	dock_update_cursor_global(&st, 0.0f, 0.0f, 0.0f, 0.0f, 1280.0f, 720.0f);
+
+	int redraws = 0;
+	for (int i = 0; i < 40; i++) {
+		if (dock_dot_step(&st, 0.28f)) {
+			redraws++;
+			dock_mark_dot_drawn(&st);
+		}
+	}
+	assert(redraws > 0 && redraws < 25);
+	/* Stationary cursor -> 0 additional redraws! */
+	int idle_redraws = 0;
+	for (int i = 0; i < 30; i++) {
+		if (dock_dot_step(&st, 0.28f))
+			idle_redraws++;
+	}
+	assert(idle_redraws == 0);
+
+	/* 7. curvewm cursor-pos IPC reply parser */
+	int cx = 0, cy = 0, ox = 0, oy = 0, ow = 0, oh = 0;
+	assert(ipc_wm_parse_cursor_pos("OK x=120 y=450 ox=0 oy=0 ow=1920 oh=1080\n",
+	                               &cx, &cy, &ox, &oy, &ow, &oh));
+	assert(cx == 120 && cy == 450 && ox == 0 && oy == 0 && ow == 1920 && oh == 1080);
+	assert(!ipc_wm_parse_cursor_pos("ERR unknown\n", &cx, &cy, &ox, &oy, &ow, &oh));
+
+	shell_state_fini(&st);
+	printf("PASS: test_dock_dot_tracking_math_and_idle_redraw\n");
+}
+
+static void test_app_menu_pin_and_dock_context_menu(void)
+{
+	char tmpdir[] = "/tmp/curve-shell-dgui-XXXXXX";
+	assert(mkdtemp(tmpdir) != NULL);
+	char conf[300];
+	snprintf(conf, sizeof(conf), "%s/dock.conf", tmpdir);
+	setenv("CURVE_DOCK_CONF", conf, 1);
+
+	shell_state_t st;
+	shell_state_init(&st);
+	shell_state_open_view(&st, VIEW_APP_MENU);
+
+	/* Use deterministic fallback apps sorted alphabetically */
+	memset(&st.apps, 0, sizeof(st.apps));
+	desktop_apps_add_fallbacks(&st.apps);
+	st.filtered_count = desktop_apps_filter(&st.apps, "", st.filtered, MAX_DESKTOP_APPS);
+	dock_config_defaults(&st.dock_cfg);
+	st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+
+	/* Slot 0 is at (12, 56), card_w=154 -> pin button at (12+154-25 = 141, 56+5 = 61) */
+	const char *slot0_id = st.apps.items[st.filtered[0]].id;
+	bool was_pinned = dock_config_is_pinned(&st.dock_cfg, slot0_id);
+	assert(view_compute_hover_id(&st, 150, 70) == 300);
+
+	/* Left-clicking the Pin button toggles pin/unpin without dismissing App Menu */
+	st.want_dismiss = false;
+	view_pointer_button(&st, 150, 70, 1u, true);
+	assert(dock_config_is_pinned(&st.dock_cfg, slot0_id) == !was_pinned);
+	assert(st.want_dismiss == false);
+
+	/* Right-clicking anywhere on slot 0 card toggles it right back */
+	view_pointer_button(&st, 40, 80, 3u, true);
+	assert(dock_config_is_pinned(&st.dock_cfg, slot0_id) == was_pinned);
+	assert(st.want_dismiss == false);
+
+	/* Quick Settings Corner Dock toggle switch at y=290..326 */
+	shell_state_open_view(&st, VIEW_QUICK_SETTINGS);
+	assert(st.dock_hidden == false);
+	assert(view_compute_hover_id(&st, 150, 308) == 251);
+	view_pointer_button(&st, 150, 308, 1u, true);
+	assert(st.dock_hidden == true);
+	view_pointer_button(&st, 150, 308, 1u, true);
+	assert(st.dock_hidden == false);
+
+	/* Expanded dock right-click context menu: Move Left, Move Right, Unpin, Hide Dock */
+	dock_config_defaults(&st.dock_cfg);
+	st.dock_item_count = dock_resolve_items(&st.dock_cfg, &st.apps, st.dock_items, DOCK_MAX_PINNED);
+	st.dock_expanded = true;
+	/* Slot 4 in 5-item dock ("settings") is at (204, 58) */
+	dock_pointer_button(&st, 204, 58, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
+	assert(st.dock_ctx_open == true);
+	assert(st.dock_ctx_item_idx == 4);
+
+	/* Click row 0 ("Move Left") -> "settings" moves from index 4 to 3 */
+	int row0_x = st.dock_ctx_x + 20;
+	int row0_y = st.dock_ctx_y + 16;
+	assert(dock_ctx_hit_row(&st, row0_x, row0_y) == 0);
+	dock_pointer_button(&st, row0_x, row0_y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	assert(st.dock_ctx_open == false);
+	assert(strcmp(st.dock_cfg.pinned[3], "settings") == 0);
+
+	/* Re-open context menu on slot 4 (now "ee") and click row 2 ("Unpin from Dock") */
+	dock_pointer_button(&st, 204, 58, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
+	assert(st.dock_ctx_open == true);
+	int row2_y = st.dock_ctx_y + 68;
+	assert(dock_ctx_hit_row(&st, st.dock_ctx_x + 20, row2_y) == 2);
+	dock_pointer_button(&st, st.dock_ctx_x + 20, row2_y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	assert(st.dock_item_count == 4);
+	assert(!dock_config_is_pinned(&st.dock_cfg, "ee"));
+
+	/* Re-open context menu on slot 3 (now "settings" at 102 deg -> x=195, y=60) and click row 3 ("Hide Dock") */
+	int hit = -1;
+	assert(dock_hit_orb(&st, 195, 60, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, &hit));
+	dock_pointer_button(&st, 195, 60, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 3u, true);
+	assert(st.dock_ctx_open == true);
+	int row3_y = st.dock_ctx_y + 100;
+	assert(dock_ctx_hit_row(&st, st.dock_ctx_x + 20, row3_y) == 3);
+	dock_pointer_button(&st, st.dock_ctx_x + 20, row3_y, DOCK_EXPANDED_SIZE, DOCK_EXPANDED_SIZE, 1u, true);
+	assert(st.dock_hidden == true);
+	assert(st.dock_expanded == false);
+
+	/* IPC dock-show / dock-pin / dock-unpin / dock-list */
+	char reply[256];
+	bool quit = false;
+	shell_handle_ipc_command(&st, "dock-show\n", reply, sizeof(reply), &quit);
+	assert(st.dock_hidden == false);
+	shell_handle_ipc_command(&st, "dock-pin ee\n", reply, sizeof(reply), &quit);
+	assert(dock_config_is_pinned(&st.dock_cfg, "ee"));
+	shell_handle_ipc_command(&st, "dock-list\n", reply, sizeof(reply), &quit);
+	assert(strstr(reply, "hidden=0") != NULL);
+	assert(strstr(reply, "ee") != NULL);
+
+	shell_state_fini(&st);
+	unsetenv("CURVE_DOCK_CONF");
+	unlink(conf);
+	rmdir(tmpdir);
+	printf("PASS: test_app_menu_pin_and_dock_context_menu\n");
+}
+
 int main(void)
 {
 	test_calendar_math();
@@ -817,6 +1075,9 @@ int main(void)
 	test_filter_typing_backspace_and_search_status();
 	test_qs_mic_and_audio_switcher();
 	test_notifications_view_and_anchor();
-	printf("ALL CURVE-SHELL 0.2.4 UNIT TESTS PASSED\n");
+	test_dock_config_parse_save_pin_unpin_reorder_hide();
+	test_dock_dot_tracking_math_and_idle_redraw();
+	test_app_menu_pin_and_dock_context_menu();
+	printf("ALL CURVE-SHELL 0.2.5 UNIT TESTS PASSED\n");
 	return 0;
 }
